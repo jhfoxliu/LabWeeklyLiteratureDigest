@@ -47,6 +47,7 @@ concurrency:
   # Shared write lock across literature_harvester, literature_triage, and vendor_watch
   group: lab-weekly-literature-digest-data-write
   cancel-in-progress: false
+  queue: max
 
 jobs:
   vendor-watch:
@@ -64,32 +65,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch "${{ github.ref_name }}" \
+          git clone --depth=1 --no-checkout \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
             repo-code
+          git -C repo-code fetch --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout --detach FETCH_HEAD
           git -C repo-code remote set-url origin "https://github.com/${{ github.repository }}.git"
-
-      - name: Checkout isolated data/harvester branch (read-only)
-        shell: bash
-        run: |
-          set -euo pipefail
-          OBJ_FMT=$(git -C repo-code rev-parse --show-object-format 2>/dev/null || echo "sha1")
-          mkdir -p repo-data
-          cd repo-data
-          git init --object-format="${OBJ_FMT}"
-          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          if git ls-remote --exit-code --heads origin data/harvester >/dev/null 2>&1; then
-            git fetch --depth=1 origin data/harvester
-            git checkout -B data/harvester origin/data/harvester
-          else
-            git checkout --orphan data/harvester
-          fi
-          git remote set-url origin "https://github.com/${{ github.repository }}.git"
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - name: Export allowlisted inputs without the feedback store
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          python3 -B repo-code/scripts/review_inputs.py vendor
+
 
       - name: Harvest vendor catalogs & diff against registry (0 LLM tokens)
         id: harvest
@@ -106,6 +101,7 @@ jobs:
             "--config" "repo-code/config/vendor_watch_config.json"
             "--registry-dir" "repo-data/registry"
             "--out-all" "stage/candidates/vendor_all.jsonl"
+            "--backlog" "repo-data/candidates/vendor_new.jsonl"
             "--out-new" "stage/candidates/vendor_new.jsonl"
           )
           if [ "${{ inputs.mock_vendors }}" = "true" ]; then
@@ -119,6 +115,7 @@ jobs:
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN: ${{ secrets.LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN }}
+          INPUT_MAX_PITCHES: ${{ inputs.max_pitches || '10' }}
           VENDOR_TRIAGE_PROMPTS: ${{ secrets.VENDOR_TRIAGE_PROMPTS }}
           WATCHDOG_REQUIRED: ${{ vars.WATCHDOG_REQUIRED }}
           LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET: ${{ secrets.LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET }}
@@ -142,7 +139,7 @@ jobs:
             "--candidates" "stage/candidates/vendor_new.jsonl"
             "--output-dir" "${{ steps.harvest.outputs.out_dir }}"
             "--registry-dir" "repo-data/registry"
-            "--max-pitches" "${{ inputs.max_pitches || '10' }}"
+            "--max-pitches" "$INPUT_MAX_PITCHES"
             "--run-tag" "${{ steps.harvest.outputs.run_tag }}"
             "--skip-registry-write"
           )
@@ -162,7 +159,7 @@ jobs:
 
   publish-vendor-watch:
     needs: vendor-watch
-    if: ${{ inputs.dry_run != true && needs.vendor-watch.outputs.new_count != '0' }}
+    if: ${{ inputs.dry_run != true && inputs.mock_agents != true && inputs.mock_vendors != true && needs.vendor-watch.outputs.new_count != '0' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -174,9 +171,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch "${{ github.ref_name }}" \
+          git clone --depth=1 --no-checkout \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
             repo-code
+          git -C repo-code fetch --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout --detach FETCH_HEAD
 
       - name: Checkout isolated data/harvester branch
         shell: bash
@@ -228,12 +227,16 @@ jobs:
           sys.path.insert(0, "repo-code/scripts")
           import lab_weekly_literature_digest_security_gates as sg
           from registry_db import RegistryDB
+          from run_vendor_triage import render_vendor_digest_md
 
           stage_out, dest_out, cand_path, reg_dir, max_pitches = (
               Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5])
           )
           new_items = [json.loads(ln) for ln in cand_path.read_text("utf-8").splitlines() if ln.strip()]
-          allowed_ids = {it["item_id"] for it in new_items if isinstance(it, dict) and it.get("item_id")}
+          allowed_ids = set(json.loads((stage_out / "reviewed_ids.json").read_text("utf-8")))
+          if not allowed_ids or not allowed_ids <= {it["item_id"] for it in new_items[:50]}:
+              raise ValueError("Unexpected vendor review batch")
+          new_items = [it for it in new_items if it["item_id"] in allowed_ids]
           pitches_doc = json.loads((stage_out / "01_pitches.json").read_text("utf-8"))
           verdict_doc = json.loads((stage_out / "04_verdict.json").read_text("utf-8"))
 
@@ -247,9 +250,10 @@ jobs:
           dest_out.mkdir(parents=True, exist_ok=True)
           (dest_out / "01_pitches.json").write_text(json.dumps(pitches_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
           (dest_out / "04_verdict.json").write_text(json.dumps(verdict_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-          for fname in ("vendor_digest.md", "security_events.jsonl"):
-              if (stage_out / fname).exists():
-                  shutil.copy2(stage_out / fname, dest_out / fname)
+          report = render_vendor_digest_md(pitches_doc, verdict_doc, dest_out.name)
+          (dest_out / "vendor_digest.md").write_text(report, encoding="utf-8")
+          if (stage_out / "security_events.jsonl").exists():
+              shutil.copy2(stage_out / "security_events.jsonl", dest_out / "security_events.jsonl")
 
           db = RegistryDB(reg_dir)
           for it in new_items:
@@ -324,7 +328,9 @@ jobs:
         run: |
           set -euo pipefail
           cd repo-data
-          git add candidates/vendor_*.jsonl vendor_triage/ registry/
+          git add candidates/vendor_*.jsonl
+          if [ -d registry ]; then git add registry/; fi
+          if [ -d vendor_triage ]; then git add vendor_triage/; fi
           if git diff --cached --quiet; then
             echo "No vendor watch changes to push."
             exit 0

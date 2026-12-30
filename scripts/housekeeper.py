@@ -20,6 +20,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import logging
+import re
 import shutil
 import sys
 import time
@@ -28,6 +29,9 @@ from typing import Iterable, List, Optional, Sequence, Tuple
 
 PROTECTED_NAMES = {
     "seen_keys.txt",
+    "vendor_new.jsonl",
+    "vendor_all.jsonl",
+    "published_run.txt",
     "latest.jsonl",
     "latest.md",
     "latest.csv",
@@ -60,12 +64,29 @@ def dir_size_bytes(root: Path) -> int:
     return sum(p.stat().st_size for p in iter_files(root))
 
 
+ARCHIVE = re.compile(r"(?:candidates|run_summary)_[0-9]{8}_([0-9]{8})\.(?:jsonl|csv|md|json)")
+
+
+def archive_time(path: Path) -> float:
+    # A fresh Git checkout resets mtimes. Use the recorded batch end day.
+    match = ARCHIVE.fullmatch(path.name)
+    if match:
+        try:
+            day = dt.datetime.strptime(match[1], "%Y%m%d")
+            return day.replace(tzinfo=dt.timezone.utc).timestamp()
+        except ValueError:
+            pass
+    return path.stat().st_mtime
+
+
 def prune_old_files(
     root: Path,
     retain_days: int,
     dry_run: bool,
     logger: logging.Logger,
     protected: Sequence[str] = tuple(PROTECTED_NAMES),
+    *,
+    archives_only: bool = True,
 ) -> Tuple[int, int]:
     """Delete unprotected files older than retain_days; returns (deleted_count, freed_bytes)."""
     if not root.exists() or retain_days <= 0:
@@ -77,11 +98,14 @@ def prune_old_files(
     freed_bytes = 0
 
     for f in sorted(iter_files(root), key=lambda p: p.stat().st_mtime):
+        if archives_only and (f.parent != root or not ARCHIVE.fullmatch(f.name)):
+            continue
         if f.name in protected_set:
             continue
         stat = f.stat()
-        if stat.st_mtime < cutoff:
-            age_days = (time.time() - stat.st_mtime) / 86400
+        modified = archive_time(f)
+        if modified < cutoff:
+            age_days = (time.time() - modified) / 86400
             if dry_run:
                 logger.info("[dry-run] Would delete expired file (%.1fd): %s (%d B)", age_days, f, stat.st_size)
             else:
@@ -118,9 +142,9 @@ def enforce_dir_quota(
     freed_bytes = 0
 
     candidates = [
-        f for f in iter_files(root) if f.name not in PROTECTED_NAMES
+        f for f in iter_files(root) if f.parent == root and ARCHIVE.fullmatch(f.name)
     ]
-    candidates.sort(key=lambda p: p.stat().st_mtime)
+    candidates.sort(key=archive_time)
 
     for f in candidates:
         if current <= limit_bytes:
@@ -231,7 +255,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     )
 
     c_cnt, c_bytes = prune_old_files(cand_dir, args.retain_days, args.dry_run, logger)
-    l_cnt, l_bytes = prune_old_files(logs_dir, args.log_retain_days, args.dry_run, logger, protected=())
+    l_cnt, l_bytes = prune_old_files(logs_dir, args.log_retain_days, args.dry_run, logger, protected=(), archives_only=False)
     q_cnt, q_bytes = enforce_dir_quota(cand_dir, args.max_total_mb, args.dry_run, logger)
     dropped_keys = trim_seen_db(seen_db, args.max_seen_keys, args.dry_run, logger)
 

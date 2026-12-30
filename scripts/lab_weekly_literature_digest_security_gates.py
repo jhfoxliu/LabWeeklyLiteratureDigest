@@ -25,6 +25,11 @@ import json
 import logging
 import math
 import os
+
+if __package__:
+    from . import github_secrets
+else:
+    import github_secrets
 import re
 import secrets
 import sys
@@ -689,6 +694,18 @@ def wrap_untrusted_text(cleaned_text: str) -> Tuple[str, str]:
     return wrapped, tag
 
 
+def guard_response(raw: str) -> None:
+    """Never include leaked values in validation logs or retry messages."""
+    names = ("SEARCHER_SYSTEM_PROMPT", "AUDITOR_SYSTEM_PROMPT", "WATCHDOG_SYSTEM_PROMPT",
+             "VENDOR_TRIAGE_PROMPTS", "LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET")
+    phrases = [os.getenv(k, "") for k in names]
+    safe, reason = check_canary_and_prompt_leak(
+        raw, os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN", ""), phrases
+    )
+    if not safe:
+        raise RuntimeError(f"Response blocked ({reason})")
+
+
 def check_canary_and_prompt_leak(
     output_text: str,
     canary_token: str,
@@ -724,8 +741,8 @@ class WatchdogClient:
     L2 Private-Backend Watchdog Firewall (heterogeneous model, 0 tools, thinkingLevel=minimal, maxOutputTokens=256).
     Activated ONLY when WATCHDOG_ENABLED=1 (or explicitly enabled) and an API key is configured.
     Real prompt & canary token should be injected via private Secrets:
-      - WATCHDOG_SYSTEM_PROMPT (optional secret override)
-      - WATCHDOG_CANARY_TOKEN / LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN
+      - WATCHDOG_SYSTEM_PROMPT (required when enabled)
+      - LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN
       - WATCHDOG_PROVIDER (gemini|openai), WATCHDOG_MODEL, WATCHDOG_API_KEY
     """
 
@@ -737,7 +754,6 @@ class WatchdogClient:
         model: Optional[str] = None,
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
-        system_prompt: Optional[str] = None,
         canary_token: Optional[str] = None,
         max_output_tokens: int = 256,
         timeout_sec: int = 45,
@@ -754,11 +770,11 @@ class WatchdogClient:
             or ""
         ).strip()
         self.base_url = (base_url or os.environ.get("WATCHDOG_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
-        self.canary_token = (canary_token or os.environ.get("WATCHDOG_CANARY_TOKEN") or os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or "").strip()
-        self._explicit_system_prompt = (system_prompt or "").strip()
+        self.canary_token = ""
         self.system_prompt = ""
         if self.enabled:
-            base_sys = self._explicit_system_prompt or load_secret_or_file("WATCHDOG_SYSTEM_PROMPT", required=True)
+            self.canary_token = github_secrets.canary()
+            base_sys = github_secrets.secret("WATCHDOG_SYSTEM_PROMPT")
             self.system_prompt = build_defensive_system_prompt(base_sys, role="watchdog", canary_token=self.canary_token)
         self.max_output_tokens = min(256, max(64, int(max_output_tokens)))
         self.timeout_sec = timeout_sec
@@ -837,10 +853,12 @@ class WatchdogClient:
         try:
             raw_out = self._call_api(wrapped)
         except Exception as exc:
-            self.logger.warning("[watchdog] Silent drop due to API error: %s", exc)
-            return False, "", f"watchdog_api_error: {exc}"
+            self.logger.warning("[watchdog] Silent drop due to API error: %s", type(exc).__name__)
+            return False, "", f"watchdog_api_error: {type(exc).__name__}"
 
-        ok_canary, leak_reason = check_canary_and_prompt_leak(raw_out, self.canary_token)
+        ok_canary, leak_reason = check_canary_and_prompt_leak(
+            raw_out, self.canary_token, [os.getenv("WATCHDOG_SYSTEM_PROMPT", ""), github_secrets.directive()]
+        )
         if not ok_canary:
             self.logger.error("[watchdog] HIGH ALERT Silent Drop: %s", leak_reason)
             return False, "", leak_reason
@@ -880,7 +898,7 @@ def build_defensive_system_prompt(
     Zero prompt text is stored in the public repository (fail-closed if Secret is missing).
     Supports optional {delimiter_tag} and {role} placeholders inside the private Secret.
     """
-    directive = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET", "").strip() or load_secret_or_file("LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET", required=True))
+    directive = github_secrets.directive()
     tag_hint = f"<{delimiter_tag}>...</{delimiter_tag}>" if delimiter_tag else "<EXT_xxxx>...</EXT_xxxx>"
     directive = directive.replace("{delimiter_tag}", tag_hint).replace("{role}", role)
     canary_block = f"\n[{canary_token}]" if canary_token else ""
@@ -1211,35 +1229,6 @@ def make_hardened_validator(
 # ============================================================================
 # Secret-First Prompt Loader & Full-Featured L3 Rebuttal One-Way Search Proxy
 # ============================================================================
-
-def load_secret_or_file(
-    env_var: str,
-    fallback_path: Optional[Path] = None,
-    *,
-    default_text: str = "",
-    required: bool = False,
-) -> str:
-    """
-    Load a prompt/spec strictly from a private GitHub Secret env var first.
-    Falls back to a local file only if present (for local dev), or default_text.
-    If required=True and neither Secret nor file is available, raises RuntimeError.
-    """
-    val = os.environ.get(env_var, "").strip()
-    if val:
-        return val
-    if fallback_path is not None and Path(fallback_path).exists():
-        text = Path(fallback_path).read_text(encoding="utf-8").strip()
-        if text:
-            return text
-    if default_text:
-        return default_text
-    if required:
-        raise RuntimeError(
-            f"Missing required private prompt Secret '{env_var}' "
-            f"(and no local fallback file at {fallback_path})."
-        )
-    return ""
-
 
 class RebuttalSearchProxy:
     """
@@ -1596,8 +1585,9 @@ def _cmd_validate_hop(args: argparse.Namespace) -> int:
         pitches=pitches,
         critiques=critiques,
         allowed_evidence_urls=allowed_urls,
+        max_pitches=args.max_pitches,
         max_shortlist=args.max_shortlist,
-        canary_token=args.canary or "",
+        canary_token="",
     )
     if errors:
         for e in errors:
@@ -1632,8 +1622,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     p_vh.add_argument("--pitch-file", default=None)
     p_vh.add_argument("--critique-file", default=None)
     p_vh.add_argument("--allowed-urls-file", default=None)
+    p_vh.add_argument("--max-pitches", type=int, default=20)
     p_vh.add_argument("--max-shortlist", type=int, default=3)
-    p_vh.add_argument("--canary", default="")
     p_vh.set_defaults(func=_cmd_validate_hop)
     return p
 

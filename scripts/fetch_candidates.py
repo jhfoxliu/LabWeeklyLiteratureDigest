@@ -336,7 +336,7 @@ class HttpClient:
                     self.logger.warning(
                         "HTTP %s on %s (attempt %d/%d), retrying in %.1fs",
                         err.code,
-                        url[:120],
+                        url.partition("?")[0],
                         attempt,
                         self.retries,
                         sleep_s,
@@ -350,10 +350,10 @@ class HttpClient:
                     sleep_s = self.backoff_sec * attempt
                     self.logger.warning(
                         "Network error on %s (attempt %d/%d): %s, retrying in %.1fs",
-                        url[:120],
+                        url.partition("?")[0],
                         attempt,
                         self.retries,
-                        err,
+                        type(err).__name__,
                         sleep_s,
                     )
                     time.sleep(sleep_s)
@@ -402,7 +402,7 @@ def fetch_crossref(
             }
         )
         url = f"https://api.crossref.org/journals/{urllib.parse.quote(issn)}/works?{params}"
-        logger.debug("[crossref] GET %s", url)
+        logger.debug("[crossref] GET %s", url.partition("?")[0])
         data = client.get_json(url)
         items = data.get("message", {}).get("items", [])
         logger.info("[crossref] ISSN %s returned %d items", issn, len(items))
@@ -495,7 +495,7 @@ def fetch_pubmed(
         "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/esearch.fcgi?"
         + urllib.parse.urlencode(esearch_params)
     )
-    logger.debug("[pubmed] esearch %s", esearch_url)
+    logger.debug("[pubmed] esearch %s", esearch_url.partition("?")[0])
     search_data = client.get_json(esearch_url)
     pmids = search_data.get("esearchresult", {}).get("idlist", [])
     logger.info("[pubmed] Matched %d PMIDs", len(pmids))
@@ -638,7 +638,7 @@ def fetch_europepmc(
         }
     )
     url = f"https://www.ebi.ac.uk/europepmc/webservices/rest/search?{params}"
-    logger.debug("[europepmc] GET %s", url)
+    logger.debug("[europepmc] GET %s", url.partition("?")[0])
     data = client.get_json(url)
     items = data.get("resultList", {}).get("result", [])
     logger.info("[europepmc] Returned %d items", len(items))
@@ -716,7 +716,7 @@ def fetch_biorxiv(
 
     for _ in range(max_pages):
         url = f"https://api.biorxiv.org/details/biorxiv/{start_date}/{end_date}/{cursor}/json"
-        logger.debug("[biorxiv] GET %s", url)
+        logger.debug("[biorxiv] GET %s", url.partition("?")[0])
         data = client.get_json(url)
         collection = data.get("collection", [])
         if not collection:
@@ -796,7 +796,7 @@ def fetch_openalex(
         params_dict["search"] = query.strip()
 
     url = "https://api.openalex.org/works?" + urllib.parse.urlencode(params_dict)
-    logger.debug("[openalex] GET %s", url)
+    logger.debug("[openalex] GET %s", url.partition("?")[0])
     data = client.get_json(url)
     items = data.get("results", [])
     logger.info("[openalex] Returned %d items", len(items))
@@ -1114,6 +1114,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--min-score", type=int, default=2, help="Minimum keyword score threshold (default: 2; 0 disables filtering)")
     parser.add_argument("--max-per-api", type=int, default=50, help="Max records fetched per API (default: 50)")
+    parser.add_argument("--update-latest", action="store_true",
+                        help="Update latest pointers from this exact successful batch")
     parser.add_argument("--top-k", type=int, default=30, help="Max candidates in final output (default: 30)")
     parser.add_argument(
         "--abstract-max-chars",
@@ -1177,6 +1179,9 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     if invalid_fmts or not selected_formats:
         logger.error("Unsupported output formats: %s (supported: %s)", invalid_fmts, ", ".join(SUPPORTED_FORMATS))
         return 2
+
+    if args.update_latest and "jsonl" not in selected_formats:
+        selected_formats.append("jsonl")
 
     issns = split_csv(args.issns) or extract_config_issns(cfg) or list(DEFAULT_ISSNS)
     default_q = "(cloning OR nuclease OR ligase OR CRISPR OR recombinase OR RNA modification)"
@@ -1289,8 +1294,14 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             api_stats[api_name] = {"status": "ok", "count": len(batch)}
             all_papers.extend(batch)
         except Exception as exc:
-            api_stats[api_name] = {"status": "error", "error": str(exc)}
-            logger.exception("[%s] Harvest failed (isolated; continuing other sources): %s", api_name, exc)
+            # The URL and exception message can contain API credentials.
+            category = type(exc).__name__
+            api_stats[api_name] = {"status": "error", "error": category}
+            logger.warning("[%s] Harvest failed (%s)", api_name, category)
+
+    if not any(result["status"] == "ok" for result in api_stats.values()):
+        logger.error("All selected sources failed. Keeping the previous batch.")
+        return 1
 
     if args.digest_export and not args.dry_run:
         # Capture observed pairs before deduplication, including already seen papers.
@@ -1376,6 +1387,10 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         "elapsed_sec": round(elapsed, 2),
     }
     meta_file.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
+    if args.update_latest:
+        for fmt, file in written_files.items():
+            (out_dir / f"latest.{fmt}").write_bytes(Path(file).read_bytes())
+        (out_dir / "latest_summary.json").write_bytes(meta_file.read_bytes())
     logger.info("Export complete | files=%s | summary=%s", written_files, meta_file)
     return 0
 

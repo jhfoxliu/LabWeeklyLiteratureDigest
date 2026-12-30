@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -90,7 +91,9 @@ class TestL2L3L4L5Guards(unittest.TestCase):
         self.assertFalse(sg.check_canary_and_prompt_leak(f"Encoded: {b64_c}", canary)[0])
 
         import os
-        os.environ.pop("LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET", None)
+        env = mock.patch.dict(os.environ, {"GITHUB_ACTIONS": "true"}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
         with self.assertRaises(RuntimeError):
             sg.build_defensive_system_prompt("Base prompt.", role="searcher", canary_token=canary, delimiter_tag=tag)
 
@@ -255,6 +258,8 @@ class TestVendorWatchBugFixesAndHardening(unittest.TestCase):
                 return {"pitches": [{"itemId": "vendor:evil:hallucinated-id", "title": "Fake"}]}
 
             with mock.patch.dict("os.environ", {
+                "GITHUB_ACTIONS": "true",
+                "LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN": "test-canary",
                 "VENDOR_TRIAGE_PROMPTS": "Prompt spec",
                 "LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET": "Directive {role} {delimiter_tag}",
                 "WATCHDOG_ENABLED": "0",

@@ -173,6 +173,7 @@ def harvest_vendors(
     out_new: Path,
     *,
     mock_vendors: bool = False,
+    backlog: Path | None = None,
 ) -> dict[str, Any]:
     cfg = json.loads(config_path.read_text(encoding="utf-8"))
     include_kw = cfg.get("filters", {}).get("include_keywords", [])
@@ -290,9 +291,19 @@ def harvest_vendors(
 
     all_list = [dedup[k] for k in sorted(dedup)]
     new_list: list[dict[str, Any]] = []
-    for it in all_list:
+    # Keep unreviewed entries even after they disappear from a rolling feed.
+    pending = {}
+    if backlog and backlog.is_file() and not mock_vendors:
+        for line in backlog.read_text("utf-8").splitlines():
+            if line.strip():
+                item = json.loads(line)
+                pending[item["item_id"]] = item
+    pending.update((item["item_id"], item) for item in all_list)
+    skipped_known = 0
+    for it in pending.values():
         tkey = _canonical_title_key(it["title"])
         if it["item_id"] in known or (tkey and tkey in known_title_keys) or (it["url"] and it["url"] in known_urls):
+            skipped_known += 1
             continue
         new_list.append(it)
 
@@ -311,7 +322,7 @@ def harvest_vendors(
         "harvested_at": utc_now_iso(),
         "total_matched": len(all_list),
         "new_count": len(new_list),
-        "skipped_known": len(all_list) - len(new_list),
+        "skipped_known": skipped_known,
         "skipped_cross_vendor_dups": skipped_cross_vendor_dups,
         "security_dropped": security_dropped,
         "sources": source_stats,
@@ -324,6 +335,7 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--config", default=str(SCRIPT_DIR.parent / "config" / "vendor_watch_config.json"))
     p.add_argument("--registry-dir", default="registry")
     p.add_argument("--out-all", default="candidates/vendor_all.jsonl")
+    p.add_argument("--backlog", type=Path)
     p.add_argument("--out-new", default="candidates/vendor_new.jsonl")
     p.add_argument("--mock-vendors", action="store_true", help="Use built-in mock vendor items (no network)")
     args = p.parse_args(argv)
@@ -334,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
         Path(args.out_all),
         Path(args.out_new),
         mock_vendors=args.mock_vendors,
+        backlog=args.backlog,
     )
     print(json.dumps(summary, ensure_ascii=False, indent=2))
 

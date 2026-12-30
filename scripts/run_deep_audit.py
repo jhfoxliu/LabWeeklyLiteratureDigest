@@ -313,6 +313,7 @@ def run_validated_object(
     for attempt in range(1, max_retries + 2):
         logger.info("[%s] Calling %s (%s) attempt %d/%d...", stage_name, client.provider, client.model, attempt, max_retries + 1)
         raw = client.generate(system_prompt, current_prompt, logger)
+        rtp.sg.guard_response(raw)
         text = raw.strip()
         m = rtp.FENCE_RE.search(text)
         if m:
@@ -404,6 +405,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     args = parser.parse_args(argv)
 
     logger = rtp.setup_logger(Path(args.log_file) if args.log_file else None, args.log_level)
+    canary = rtp.sg.github_secrets.canary()
+    rtp.sg.github_secrets.directive()
+    searcher_role = rtp.sg.github_secrets.secret("SEARCHER_SYSTEM_PROMPT")
+    auditor_role = rtp.sg.github_secrets.secret("AUDITOR_SYSTEM_PROMPT")
     source = build_paper_source(args)
     paper_refs = source.list_papers()
     if not paper_refs:
@@ -450,47 +455,29 @@ def main(argv: Optional[List[str]] = None) -> int:
         pitch, critique = match_stage2a_context(ref.name, pitches, critiques_by_id)
         pid = pitch["pitchId"] if pitch else None
 
-        step_s_prompt = (
-            "Task: Perform a full-text wet-lab technical extraction for LabWeeklyLiteratureDigest.\n"
-            "Rules:\n"
-            "- Extract ONLY concrete, verifiable wet-lab parameters (exact sequences, overhangs, lengths, enzymes, "
-            "buffers, mismatch tolerances, edge-case failure modes) directly from the Full Text.\n"
-            "- Answer any Adversarial Triage blocking questions (`Q1..Q3`) below with exact section/figure/table citations; "
-            "if still absent, state 'NOT REPORTED IN FULL TEXT'. NEVER fabricate parameters.\n"
-            "- Write strictly in English; `summary` <= 300 English words. Output ONLY a valid JSON object:\n"
-            '{"title":"...","verifiedBiochemRules":["..."],"resolvedQuestions":[{"id":"Q1","answer":"...","sectionRef":"Methods / Fig 2"}],'
-            '"mvpSpec":"Concrete implementable wet-lab designer spec","limitations":["..."],"summary":"<= 300 words"}\n\n'
-            f"Adversarial Triage Pitch (if matched): {json.dumps(pitch, ensure_ascii=False)}\n"
-            f"Adversarial Triage Critique Q1..Q3 (if matched): {json.dumps(critique, ensure_ascii=False)}\n\n"
-            f"Full Text ({ref.name}):\n{full_text}"
-        )
+        step_s_prompt, search_tag = rtp.sg.wrap_untrusted_text(json.dumps({
+            "stage": "deep_extract", "file": ref.name, "text": full_text,
+            "pitch": pitch, "critique": critique,
+        }, ensure_ascii=False))
         extraction = run_validated_object(
             f"deep_extract:{ref.name}",
             searcher,
-            rtp.SEARCHER_SYSTEM,
+            rtp.sg.build_defensive_system_prompt(searcher_role, role="searcher",
+                                                 canary_token=canary, delimiter_tag=search_tag),
             step_s_prompt,
             validate_deep_extraction,
             args.max_retries,
             logger,
         )
 
-        step_a_prompt = (
-            "Task: As the independent LabWeeklyLiteratureDigest Deep Auditor (Study Section), audit this full-text technical extraction.\n"
-            "Rules:\n"
-            "- Enforce the Wet-Lab Experimental Design Hard Scope Gate (pure bioinformatics/AI-only -> deepScore=1, rejected).\n"
-            "- Verify whether Adversarial Triage blocking questions were truly resolved with concrete full-text parameters.\n"
-            "- Output `deepScore` (integer 1..5, 5=best), 4-dim `rubric` (1..5), `buildDecision` "
-            '("ready_for_build" | "needs_kernel_rfc" | "deferred" | "rejected"), and `rationale` (<= 120 English words).\n'
-            "- Output ONLY a valid JSON object:\n"
-            '{"deepScore":4,"rubric":{"biochemClarity":5,"kernelReadiness":4,"userDemand":4,"maintenanceSafety":4},'
-            '"buildDecision":"ready_for_build","blockingRisks":["..."],"rationale":"<= 120 words"}\n\n'
-            f"Adversarial Triage Critique (if matched): {json.dumps(critique, ensure_ascii=False)}\n"
-            f"Full-Text Extraction:\n{json.dumps(extraction, ensure_ascii=False)}"
-        )
+        step_a_prompt, audit_tag = rtp.sg.wrap_untrusted_text(json.dumps({
+            "stage": "deep_audit", "critique": critique, "extraction": extraction,
+        }, ensure_ascii=False))
         verdict = run_validated_object(
             f"deep_audit:{ref.name}",
             auditor,
-            rtp.AUDITOR_SYSTEM,
+            rtp.sg.build_defensive_system_prompt(auditor_role, role="auditor",
+                                                 canary_token=canary, delimiter_tag=audit_tag),
             step_a_prompt,
             validate_deep_verdict,
             args.max_retries,

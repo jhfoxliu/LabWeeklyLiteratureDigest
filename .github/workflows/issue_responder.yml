@@ -1,0 +1,89 @@
+name: Literature Issue Feedback
+
+on:
+  workflow_dispatch:
+  issue_comment:
+    types: [created]
+
+permissions: {}
+
+jobs:
+  record-feedback:
+    environment: feedback-vault
+    if: >-
+      github.ref == format('refs/heads/{0}', github.event.repository.default_branch) &&
+      (github.event_name == 'workflow_dispatch' ||
+      (github.event.issue.pull_request == null &&
+      github.event.issue.user.login == 'github-actions[bot]' &&
+      github.event.comment.user.type == 'User' &&
+      (contains(github.event.issue.labels.*.name, 'triage-digest') ||
+       contains(github.event.issue.labels.*.name, 'weekly-digest')) &&
+      (github.event.comment.user.id == github.event.repository.owner.id ||
+       vars.PAPER_FEEDBACK_REVIEWERS != '')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    concurrency:
+      group: lab-weekly-literature-digest-data-write
+      queue: max
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      issues: write
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Read trusted code and isolated data
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          remote="https://github.com/$GITHUB_REPOSITORY.git"
+          git clone --depth=1 --no-checkout "$remote" repo-code
+          git -C repo-code fetch --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout --detach FETCH_HEAD
+          git clone --depth=1 --branch data/harvester --single-branch "$remote" repo-data
+
+      - name: Install pinned age library
+        run: |
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes -r repo-code/config/requirements-vault.txt
+      - name: Verify comment or migrate existing feedback
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          FEEDBACK_PRIVATE_KEY: ${{ secrets.FEEDBACK_PRIVATE_KEY }}
+          PAPER_FEEDBACK_REVIEWERS: ${{ vars.PAPER_FEEDBACK_REVIEWERS }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            python3 -B repo-code/scripts/issue_responder.py --root repo-data migrate
+          else
+            python3 -B repo-code/scripts/issue_responder.py --root repo-data respond --reply "$RUNNER_TEMP/paper-feedback.md"
+          fi
+
+      - name: Commit ciphertext before confirming feedback
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ISSUE_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          cd repo-data
+          if [ -f feedback/current.jsonl.age ]; then
+            git add -- feedback/current.jsonl.age
+            if [ -d feedback/encrypted ]; then git add -- feedback/encrypted/; fi
+            for old in feedback/events.jsonl feedback/current.jsonl; do
+              test ! -e "$old"
+              if git ls-files --error-unmatch "$old" >/dev/null 2>&1; then git add -u -- "$old"; fi
+            done
+            if ! git diff --cached --quiet; then
+              git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+                commit -m "Update encrypted human feedback"
+              git push origin HEAD:refs/heads/data/harvester
+            fi
+          fi
+          reply="$RUNNER_TEMP/paper-feedback.md"
+          if [ "$GITHUB_EVENT_NAME" != issue_comment ] || [ ! -s "$reply" ]; then exit 0; fi
+          gh issue comment "$ISSUE_NUMBER" --repo "$GITHUB_REPOSITORY" --body-file "$reply"

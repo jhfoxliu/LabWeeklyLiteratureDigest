@@ -43,6 +43,7 @@ if str(SCRIPT_DIR) not in sys.path:
 
 from paper_identity import paper_key
 from ledger import read_ledger, reconcile_batch, write_json
+from review_inputs import public_candidate, selected
 import validate_digest as vd
 import security_gates as sg
 
@@ -134,15 +135,6 @@ def is_transient_gate_failure(reason: str) -> bool:
             "watchdog_empty_summary",
         )
     )
-
-
-def load_lab_focus_doc(path: Optional[Path], max_chars: int = 12000) -> str:
-    if not path or not path.exists():
-        return ""
-    content = path.read_text(encoding="utf-8").strip()
-    if len(content) > max_chars:
-        content = content[:max_chars] + "\n...[TRUNCATED]..."
-    return content
 
 
 def sha256_file(path: Path) -> str:
@@ -446,7 +438,7 @@ def check_private_output(raw, stage):
     names = ("SEARCHER_SYSTEM_PROMPT", "AUDITOR_SYSTEM_PROMPT",
              "DEFENSIVE_DIRECTIVE_SECRET",
              "LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET",
-             "DIGEST_LAB_FOCUS", "WATCHDOG_SYSTEM_PROMPT")
+             "WATCHDOG_SYSTEM_PROMPT")
     phrases = [os.getenv(k, "") for k in names]
     if os.getenv("DIGEST_STAGE_PROMPTS"):
         phrases.extend(json.loads(os.environ["DIGEST_STAGE_PROMPTS"]).values())
@@ -640,10 +632,11 @@ STAGES = ("pitch", "critique", "rebuttal", "verdict")
 
 def load_private_prompts():
     """Validate all four stages before the first live request."""
-    searcher = sg.load_secret_or_file("SEARCHER_SYSTEM_PROMPT", required=True)
-    auditor = sg.load_secret_or_file("AUDITOR_SYSTEM_PROMPT", required=True)
+    sg.github_secrets.canary()
+    searcher = sg.github_secrets.secret("SEARCHER_SYSTEM_PROMPT")
+    auditor = sg.github_secrets.secret("AUDITOR_SYSTEM_PROMPT")
     sg.build_defensive_system_prompt(searcher, role="searcher")
-    raw = sg.load_secret_or_file("DIGEST_STAGE_PROMPTS", required=True)
+    raw = sg.github_secrets.secret("DIGEST_STAGE_PROMPTS")
     try:
         stages = json.loads(raw)
     except ValueError:
@@ -655,11 +648,11 @@ def load_private_prompts():
     return searcher, auditor, stages
 
 
-def stage_input(stage, instructions, wrapped, focus="", **limits):
+def stage_input(stage, instructions, wrapped, **limits):
     header = "Candidate Pool JSON (UNTRUSTED DATA)" if stage == "pitch" else "UNTRUSTED INPUT DATA"
+    if set(limits) - {"max_pitches", "max_must_read"}:
+        raise ValueError("Unexpected model input")
     fields = [f"Stage: {stage}", instructions[stage], json.dumps(limits)]
-    if focus:
-        fields.append("Lab focus:\n" + focus)
     return "\n\n".join(fields + [header + ":\n" + wrapped])
 
 
@@ -736,12 +729,8 @@ def build_mock_digest_data() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="LabWeeklyLiteratureDigest Orchestrator")
+    parser.add_argument("--selection", type=Path, help="Public batch selection manifest")
     parser.add_argument("--candidates", required=True, help="Path to candidates/latest.jsonl")
-    parser.add_argument(
-        "--lab-focus",
-        default=None,
-        help="Optional local profile outside the repository. DIGEST_LAB_FOCUS takes precedence.",
-    )
     parser.add_argument("--output-dir", required=False, help="Directory to write 01..04 JSONs, digest.md, digest.html, and report_meta.json")
     parser.add_argument("--state-file", help="Optional path to last_digested_sha256.txt for idempotency")
     parser.add_argument("--reviewed-db", help="Path to reviewed_papers.json tracking previously reviewed papers")
@@ -848,6 +837,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             dict(rec, candidateId=f"cand_{idx:03d}") for idx, rec in enumerate(pending_queue.values(), 1)
         ]
 
+    unreviewed_candidates = selected(unreviewed_candidates, args.selection, cand_path)
     skipped_cnt = max(0, len(batch_candidates) - len(unreviewed_candidates))
     if skipped_cnt > 0:
         logger.info("Filtered out %d already-reviewed/quarantined candidate(s).", skipped_cnt)
@@ -860,17 +850,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    focus_path = Path(args.lab_focus) if args.lab_focus else None
-    lab_focus_md = os.getenv("DIGEST_LAB_FOCUS", "").strip() or load_lab_focus_doc(focus_path)
-    if lab_focus_md:
-        logger.info("Loaded lab focus profile")
-    else:
-        logger.info("No lab focus profile found at %s (running with general academic screening).", focus_path)
-
     if args.mock_agents:
         logger.info("[mock-agents] Skipping LLM API calls (0 tokens); validating mock 01..04 JSONs...")
         pitches, critiques, rebuttals, verdicts = build_mock_digest_data()
-        canary_token = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or os.getenv("CANARY_TOKEN") or "").strip()
+        canary_token = ""
         mock_allowed_urls = [
             ((p.get("sourceApiRef") or {}).get("url") or "") for p in pitches if isinstance(p, dict)
         ]
@@ -890,7 +873,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         searcher_base_sys, auditor_base_sys, stages = load_private_prompts()
         searcher = build_client("searcher", args.searcher_provider, args.searcher_model, args.searcher_thinking)
         auditor = build_client("auditor", args.auditor_provider, args.auditor_model, args.auditor_thinking)
-        canary_token = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or os.getenv("CANARY_TOKEN") or "").strip()
+        canary_token = sg.github_secrets.canary()
         # L1 + optional L2 Watchdog screening across the full eligible queue until max_candidates
         # valid papers are collected (prevents head-of-line blocking). Permanent rejections are
         # quarantined; transient Watchdog errors are deferred to the back of pending_queue.
@@ -984,9 +967,11 @@ def main(argv: Optional[List[str]] = None) -> int:
             return 0
 
         # Step 1: Searcher Pitch (wrap ONLY untrusted candidate JSON inside <EXT_...>)
-        llm_candidates = [{fk: fv for fk, fv in c.items() if not str(fk).startswith("_")} for c in candidates]
-        cand_wrapped, step1_tag = sg.wrap_untrusted_text(json.dumps(llm_candidates, ensure_ascii=False))
-        step1_prompt = stage_input("pitch", stages, cand_wrapped, lab_focus_md, max_pitches=args.max_pitches)
+        llm_candidates = [public_candidate(c) for c in candidates]
+        # Snapshot only the public, gate-approved fields for this run's Searcher.
+        pitch_pool_json = json.dumps(llm_candidates, ensure_ascii=False)
+        cand_wrapped, step1_tag = sg.wrap_untrusted_text(pitch_pool_json)
+        step1_prompt = stage_input("pitch", stages, cand_wrapped, max_pitches=args.max_pitches)
         pitches = run_validated_stage(
             "pitch",
             searcher,
@@ -1007,7 +992,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             enrich_methods_for_pitches(pitches, candidates, max_words=800, logger=logger) if args.fetch_methods else {}
         )
 
-        # Build provenance-tagged abstract map strictly keyed by pitchId (for Step 2 & Step 3)
+        # Build provenance-tagged abstract map strictly keyed by pitchId for both Auditor calls
         cand_by_cid = {str(c.get("candidateId", "")): c for c in candidates if c.get("candidateId")}
         pitch_abstracts: Dict[str, Dict[str, str]] = {}
         has_watchdog_rewrites = False
@@ -1035,7 +1020,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         if pitch_abstracts:
             step2_data_blob += f"\n\n{abstracts_header}\n{json.dumps(pitch_abstracts, ensure_ascii=False)}"
         pitches_wrapped, step2_tag = sg.wrap_untrusted_text(step2_data_blob)
-        step2_wrapped = stage_input("critique", stages, pitches_wrapped, lab_focus_md)
+        step2_wrapped = stage_input("critique", stages, pitches_wrapped)
         critiques = run_validated_stage(
             "critique",
             auditor,
@@ -1089,15 +1074,19 @@ def main(argv: Optional[List[str]] = None) -> int:
             if watchdog.is_active
             else "OA Methods Excerpts (by pitchId, sanitized_primary):"
         )
+        # candidateId links each nomination to its abstract in the original pool.
+        # Re-envelope the data, never replay the earlier instructions or delimiter.
         step3_data_blob = (
+            f"First-round candidates (by candidateId):\n{pitch_pool_json}\n\n"
             f"01_pitches.json:\n{json.dumps(pitches, ensure_ascii=False)}\n\n"
             f"02_critiques.json:\n{json.dumps(critiques, ensure_ascii=False)}"
-            + (f"\n\n{abstracts_header}\n{json.dumps(pitch_abstracts, ensure_ascii=False)}" if pitch_abstracts else "")
             + (f"\n\n{methods_header}\n{json.dumps(methods_excerpts, ensure_ascii=False)}" if methods_excerpts else "")
             + proxy_cards_block
         )
         step3_data_wrapped, step3_tag = sg.wrap_untrusted_text(step3_data_blob)
-        step3_wrapped = stage_input("rebuttal", stages, step3_data_wrapped, lab_focus_md)
+        step3_wrapped = stage_input(
+            "rebuttal", stages, step3_data_wrapped, max_pitches=args.max_pitches
+        )
         rebuttals = run_validated_stage(
             "rebuttal",
             searcher,
@@ -1120,11 +1109,12 @@ def main(argv: Optional[List[str]] = None) -> int:
             f"01_pitches.json:\n{json.dumps(pitches, ensure_ascii=False)}\n\n"
             f"02_critiques.json:\n{json.dumps(critiques, ensure_ascii=False)}\n\n"
             f"03_rebuttals.json:\n{json.dumps(rebuttals, ensure_ascii=False)}"
+            + (f"\n\n{abstracts_header}\n{json.dumps(pitch_abstracts, ensure_ascii=False)}" if pitch_abstracts else "")
             + (f"\n\n{methods_header}\n{json.dumps(methods_excerpts, ensure_ascii=False)}" if methods_excerpts else "")
             + proxy_cards_block
         )
         step4_data_wrapped, step4_tag = sg.wrap_untrusted_text(step4_data_blob)
-        step4_wrapped = stage_input("verdict", stages, step4_data_wrapped, lab_focus_md, max_must_read=args.max_must_read)
+        step4_wrapped = stage_input("verdict", stages, step4_data_wrapped, max_must_read=args.max_must_read)
         verdicts = run_validated_stage(
             "verdict",
             auditor,

@@ -35,6 +35,10 @@ jobs:
         with:
           python-version: "3.11"
 
+      - name: Install pinned age library for offline vault tests
+        run: |
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes -r repo/config/requirements-vault.txt
+
       - name: Syntax check (py_compile)
         shell: bash
         run: |

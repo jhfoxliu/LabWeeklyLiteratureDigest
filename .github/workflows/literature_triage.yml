@@ -75,10 +75,115 @@ concurrency:
   # Shares write lock with harvester and vendor-watch to queue runs and prevent data/harvester push conflicts
   group: lab-weekly-literature-digest-data-write
   cancel-in-progress: false
+  queue: max
 
 jobs:
+  memory-signal:
+    if: ${{ (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch)) && vars.MEMORY_ADJUSTMENT_ENABLED == 'true' && inputs.mock_agents != true }}
+    environment: feedback-vault
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Prepare trusted code and pinned age dependency
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}" = "true"
+          gh auth setup-git
+          git clone -q --depth=1 --no-checkout "https://github.com/$GITHUB_REPOSITORY.git" repo-code
+          git -C repo-code fetch -q --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout -q --detach FETCH_HEAD
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes -r repo-code/config/requirements-vault.txt
+      - name: Read the encrypted feedback archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          remote="https://github.com/$GITHUB_REPOSITORY.git"
+          if git ls-remote --exit-code --heads "$remote" data/harvester >/dev/null; then
+            git clone -q --depth=1 --filter=blob:none --no-checkout --branch data/harvester --single-branch "$remote" repo-data
+            tree=$(git -C repo-data ls-tree --name-only HEAD -- feedback)
+            if [ -n "$tree" ]; then
+              git -C repo-data checkout HEAD -- feedback
+            fi
+          elif [ "$?" != 2 ]; then
+            exit 1
+          fi
+      - name: Encrypt aggregate for the preference job
+        env:
+          MEMORY_ADJUSTMENT_ENABLED: ${{ vars.MEMORY_ADJUSTMENT_ENABLED }}
+          FEEDBACK_PRIVATE_KEY: ${{ secrets.FEEDBACK_PRIVATE_KEY }}
+          PREFERENCE_PUBLIC_KEY: ${{ secrets.PREFERENCE_PUBLIC_KEY }}
+        run: python3 -B repo-code/scripts/memory_adjustment.py aggregate triage
+      - uses: actions/upload-artifact@v7
+        with:
+          name: memory-signal-${{ github.run_id }}
+          path: signal.age
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  memory-select:
+    needs: memory-signal
+    environment: preference-vault
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Prepare trusted code and pinned age dependency
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}" = "true"
+          gh auth setup-git
+          git clone -q --depth=1 --no-checkout "https://github.com/$GITHUB_REPOSITORY.git" repo-code
+          git -C repo-code fetch -q --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout -q --detach FETCH_HEAD
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes -r repo-code/config/requirements-vault.txt
+      - uses: actions/download-artifact@v7
+        with:
+          name: memory-signal-${{ github.run_id }}
+          path: sealed
+      - name: Export public candidates and review state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B repo-code/scripts/review_inputs.py triage
+      - name: Select papers and discard private scores
+        env:
+          MEMORY_ADJUSTMENT_ENABLED: ${{ vars.MEMORY_ADJUSTMENT_ENABLED }}
+          PREFERENCE_PRIVATE_KEY: ${{ secrets.PREFERENCE_PRIVATE_KEY }}
+          LIMIT: ${{ inputs.max_candidates || vars.MAX_CANDIDATES || '100' }}
+          FORCE: ${{ inputs.force || false }}
+        run: python3 -B repo-code/scripts/memory_adjustment.py select triage
+      - uses: actions/upload-artifact@v7
+        with:
+          name: memory-select-${{ github.run_id }}
+          path: select.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   triage-compute:
-    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    needs: [memory-signal, memory-select]
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch)) &&
+      (needs.memory-select.result == 'success' ||
+       (needs.memory-signal.result == 'skipped' && needs.memory-select.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -92,28 +197,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch "${{ github.ref_name }}" \
+          git clone --depth=1 --no-checkout \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
             repo-code
+          git -C repo-code fetch --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout --detach FETCH_HEAD
           git -C repo-code remote set-url origin "https://github.com/${{ github.repository }}.git"
-
-      - name: Checkout isolated data/harvester branch (read-only)
-        shell: bash
-        run: |
-          set -euo pipefail
-          OBJ_FMT=$(git -C repo-code rev-parse --show-object-format 2>/dev/null || echo "sha1")
-          mkdir -p repo-data
-          cd repo-data
-          git init --object-format="${OBJ_FMT}"
-          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          git fetch --depth=1 origin data/harvester
-          git checkout -B data/harvester origin/data/harvester
-          git remote set-url origin "https://github.com/${{ github.repository }}.git"
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - uses: actions/download-artifact@v7
+        if: needs.memory-select.result == 'success'
+        with:
+          name: memory-select-${{ github.run_id }}
+          path: selection
+      - name: Export allowlisted inputs without the feedback store
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          python3 -B repo-code/scripts/review_inputs.py triage
+
 
       - name: Run Adversarial Triage (Searcher <-> Auditor, read-only job)
         id: triage
@@ -142,6 +250,8 @@ jobs:
           SEARCHER_THINKING_LEVEL: ${{ inputs.searcher_thinking || vars.SEARCHER_THINKING_LEVEL || '' }}
           AUDITOR_THINKING_LEVEL: ${{ inputs.auditor_thinking || vars.AUDITOR_THINKING_LEVEL || '' }}
           GOOGLE_SEARCH_MODE: ${{ inputs.google_search || vars.GOOGLE_SEARCH_MODE || 'rebuttal' }}
+          UPSTREAM_BATCH: ${{ format('{0}:{1}', github.event.workflow_run.id, github.event.workflow_run.run_attempt) }}
+          USE_SELECTION: ${{ needs.memory-select.result == 'success' }}
           INPUT_FORCE: ${{ inputs.force || false }}
           INPUT_MOCK_AGENTS: ${{ inputs.mock_agents || false }}
           INPUT_MAX_CANDIDATES: ${{ inputs.max_candidates || vars.MAX_CANDIDATES || '100' }}
@@ -151,6 +261,11 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p run_logs stage/triage
+          if [ "$GITHUB_EVENT_NAME" = workflow_run ] && [ "$(cat repo-data/candidates/published_run.txt 2>/dev/null || true)" != "$UPSTREAM_BATCH" ]; then
+            echo "No matching published batch. Skipping triage."
+            echo "produced=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
           RUN_TAG="$(date -u +%G-W%V_%Y%m%d)"
           OUT_DIR="stage/triage/${RUN_TAG}"
           mkdir -p "${OUT_DIR}"
@@ -173,6 +288,9 @@ jobs:
             "--log-level" "INFO"
           )
 
+          if [ "$USE_SELECTION" = "true" ]; then
+            ARGS+=("--selection" "selection/select.json")
+          fi
           if [ "${INPUT_FORCE}" = "true" ]; then
             ARGS+=("--force")
           fi
@@ -201,9 +319,57 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  memory-rank:
+    needs: [triage-compute, memory-select]
+    if: ${{ needs.triage-compute.outputs.produced == 'true' && needs.memory-select.result == 'success' }}
+    environment: preference-vault
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Prepare trusted code and pinned age dependency
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}" = "true"
+          gh auth setup-git
+          git clone -q --depth=1 --no-checkout "https://github.com/$GITHUB_REPOSITORY.git" repo-code
+          git -C repo-code fetch -q --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout -q --detach FETCH_HEAD
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes -r repo-code/config/requirements-vault.txt
+      - uses: actions/download-artifact@v7
+        with:
+          name: memory-signal-${{ github.run_id }}
+          path: sealed
+      - uses: actions/download-artifact@v7
+        with:
+          name: triage-run-${{ github.run_number }}
+          path: incoming
+      - name: Compute display order without changing model scores
+        env:
+          MEMORY_ADJUSTMENT_ENABLED: ${{ vars.MEMORY_ADJUSTMENT_ENABLED }}
+          PREFERENCE_PRIVATE_KEY: ${{ secrets.PREFERENCE_PRIVATE_KEY }}
+        run: python3 -B repo-code/scripts/memory_adjustment.py rank triage
+      - uses: actions/upload-artifact@v7
+        with:
+          name: memory-rank-${{ github.run_id }}
+          path: rank.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   publish-triage:
-    needs: triage-compute
-    if: ${{ inputs.dry_run != true }}
+    needs: [triage-compute, memory-select, memory-rank]
+    if: >-
+      always() && !cancelled() && needs.triage-compute.result == 'success' &&
+      (needs.memory-select.result == 'skipped' || needs.triage-compute.outputs.produced != 'true' || needs.memory-rank.result == 'success') &&
+      (inputs.dry_run != true && inputs.mock_agents != true && needs.triage-compute.outputs.produced == 'true')
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -215,9 +381,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch "${{ github.ref_name }}" \
+          git clone --depth=1 --no-checkout \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
             repo-code
+          git -C repo-code fetch --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout --detach FETCH_HEAD
 
       - name: Checkout isolated data/harvester branch
         shell: bash
@@ -238,6 +406,11 @@ jobs:
         with:
           python-version: "3.11"
 
+      - uses: actions/download-artifact@v7
+        if: needs.memory-rank.result == 'success'
+        with:
+          name: memory-rank-${{ github.run_id }}
+          path: order
       - name: Download staged triage artifacts
         uses: actions/download-artifact@v7
         with:
@@ -248,6 +421,8 @@ jobs:
         env:
           RUN_TAG: ${{ needs.triage-compute.outputs.run_tag }}
           PRODUCED: ${{ needs.triage-compute.outputs.produced }}
+          USE_RANK: ${{ needs.memory-rank.result == 'success' }}
+          MAX_PITCHES: ${{ inputs.max_pitches || vars.MAX_PITCHES || '20' }}
           MAX_SHORTLIST: ${{ inputs.max_shortlist || vars.MAX_SHORTLIST || '10' }}
         shell: bash
         run: |
@@ -255,19 +430,26 @@ jobs:
           STAGE_TRIAGE="downloaded/stage/triage"
           [ -d "downloaded/triage" ] && STAGE_TRIAGE="downloaded/triage"
           mkdir -p repo-data/triage
-          [ -d "${STAGE_TRIAGE}" ] && cp -rf "${STAGE_TRIAGE}/." repo-data/triage/
-
           REG_DIR="repo-data/registry"
           OUT_DIR="repo-data/triage/${RUN_TAG}"
-
-          if [ "${PRODUCED}" = "true" ] && [ -f "${OUT_DIR}/04_verdict.json" ]; then
-            python3 repo-code/scripts/lab_weekly_literature_digest_security_gates.py validate-hop \
-              --stage pitch --file "${OUT_DIR}/01_pitches.json"
-            python3 repo-code/scripts/lab_weekly_literature_digest_security_gates.py validate-hop \
-              --stage verdict --file "${OUT_DIR}/04_verdict.json" \
-              --critique-file "${OUT_DIR}/02_critiques.json" \
-              --max-shortlist "${MAX_SHORTLIST}"
+          [[ "$RUN_TAG" =~ ^[0-9]{4}-W[0-9]{2}_[0-9]{8}$ ]]
+          mkdir -p "$OUT_DIR"
+          if [ "$USE_RANK" = true ]; then
+            cp order/rank.json "$OUT_DIR/display_order.json"
+          else
+            rm -f "$OUT_DIR/display_order.json"
           fi
+          python3 - "$STAGE_TRIAGE/$RUN_TAG" "$OUT_DIR" << 'PYEOF'
+          import os, sys
+          from pathlib import Path
+          sys.path.insert(0, "repo-code/scripts")
+          from run_triage_pipeline import publish_report
+          publish_report(Path(sys.argv[1]), Path(sys.argv[2]), Path("repo-data/candidates/latest.jsonl"),
+                         int(os.environ["MAX_PITCHES"]), int(os.environ["MAX_SHORTLIST"]))
+          PYEOF
+          cp "$OUT_DIR/digest.md" repo-data/triage/latest_digest.md
+          cp "$OUT_DIR/digest.html" repo-data/triage/latest_digest.html
+          cp "$STAGE_TRIAGE"/{last_triaged_sha256.txt,reviewed_papers.json} repo-data/triage/
 
           if [ -f "repo-data/triage/reviewed_papers.json" ]; then
             python3 repo-code/scripts/registry_db.py \
@@ -298,13 +480,16 @@ jobs:
           set -euo pipefail
           OUT_DIR="repo-data/triage/${RUN_TAG}"
           gh label create "triage-digest" --repo "${{ github.repository }}" --color "0E8A16" --description "Automated LabWeeklyLiteratureDigest study digest" --force || true
-          gh label create "approved-for-build" --repo "${{ github.repository }}" --color "1D76DB" --description "Human-approved shortlist item for plugin build" --force || true
+          ISSUE_BODY_FILE="$RUNNER_TEMP/triage_issue.md"
+          cp "$OUT_DIR/digest.md" "$ISSUE_BODY_FILE"
+          printf '\n\n---\nPaper feedback (report numbers): `approve #1` · `reject #2 -- reason` · `defer #3` · `clear #1` · `status` · `help`. Feedback is stored on the data branch.\n' >> "$ISSUE_BODY_FILE"
           ISSUE_URL=$(gh issue create \
             --repo "${{ github.repository }}" \
             --title "[Triage Digest] LabWeeklyLiteratureDigest Wet-Lab Tech Radar (${RUN_TAG})" \
             --label "triage-digest" \
-            --body-file "${OUT_DIR}/digest.md")
+            --body-file "$ISSUE_BODY_FILE")
           ISSUE_NUM="${ISSUE_URL##*/}"
+          python3 repo-code/scripts/issue_responder.py --root repo-data snapshot "$OUT_DIR" "$ISSUE_NUM" "$ISSUE_BODY_FILE"
           echo "Created Triage Digest Issue #${ISSUE_NUM}: ${ISSUE_URL}"
 
           if [[ "${ISSUE_NUM}" =~ ^[0-9]+$ ]] && [ -f "${OUT_DIR}/04_verdict.json" ]; then
@@ -350,6 +535,7 @@ jobs:
           set -euo pipefail
           cd repo-data
           git add triage/ registry/
+          if [ -d feedback/issues ]; then git add -- feedback/issues/; fi
           if git diff --cached --quiet; then
             echo "No triage or registry changes to push."
             exit 0

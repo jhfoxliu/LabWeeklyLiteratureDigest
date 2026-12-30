@@ -41,7 +41,7 @@ LabWeeklyLiteratureDigest uses a **GitOps Airgap (zero dedicated servers) + Thre
 
 ### 3.1 Actions Permissions
 Go to **Settings -> Actions -> General -> Workflow permissions**:
-- Enable **Read and write permissions** (required to push to `data/harvester` and create digest Issues).
+- Keep **Read repository contents and packages permissions**. Publishing jobs and the deterministic paper feedback job request write permissions.
 
 ### 3.2 API Keys & Prompts (Repository Secrets)
 Go to **Settings -> Secrets and variables -> Actions -> Secrets**:
@@ -76,7 +76,7 @@ Configure under **Settings -> Secrets and variables -> Actions -> Variables**:
 
 ### 4.1 Scheduled Runs
 - **Every Monday 02:00 UTC**: `literature_harvester.yml` harvests the past 7 days of literature and updates `data/harvester`.
-- **Automatically on Harvester completion**: `literature_triage.yml` reads `latest.jsonl`, skips papers already in `reviewed_papers.json`, runs the 4-stage adversarial review, and opens a `triage-digest` Issue.
+- **After a successful default-branch publication with matching run ID and attempt**: `literature_triage.yml` reads `latest.jsonl`, skips papers already in `reviewed_papers.json`, runs the 4-stage adversarial review, and opens a `triage-digest` Issue.
 
 ### 4.2 Manual Triggers
 1. **Actions -> LabWeeklyLiteratureDigest Harvester -> Run workflow**:
@@ -88,32 +88,16 @@ Configure under **Settings -> Secrets and variables -> Actions -> Variables**:
 
 Name files with either the `pitchId` (e.g., `pitch_04_SMITH.pdf`) or a DOI fragment (e.g., `10.1021_acs.analchem.6c06310.pdf`) to auto-link `01_pitches.json` and `Q1..Q3` critiques; unmatched PDFs are also supported for standalone review.
 
-### Local Directory Mode
-```bash
-export GEMINI_API_KEY="YOUR_KEY"
-export AUDITOR_MODEL="gemini-4-neon"
-export AUDITOR_THINKING_LEVEL="high"
+Live Deep Audit requires a trusted GitHub Actions job mapping the two shared role prompts, defensive directive, canary and provider credentials from Secrets. The role secrets must cover the `deep_extract` and `deep_audit` stages. This repository does not schedule Deep Audit. Local and Dropbox refer to the document source available to the runner. Neither source provides prompts. Confirm that the model provider may receive document content before using this mode.
 
-python3 scripts/run_deep_audit.py   --source local   --inbox ./papers_inbox   --triage-dir triage/2026-W52_20261224   --reviewed-db triage/reviewed_papers.json   --output-dir deep_audit/2026-W52
-```
-
-### Dropbox Mode
-Drop PDFs into `/LabWeeklyLiteratureDigest/papers_inbox` on Dropbox and run:
-```bash
-export DROPBOX_REFRESH_TOKEN="..."
-export DROPBOX_APP_KEY="..."
-export DROPBOX_APP_SECRET="..."
-
-python3 scripts/run_deep_audit.py   --source dropbox   --dropbox-path /LabWeeklyLiteratureDigest/papers_inbox   --triage-dir triage/2026-W52_20261224   --reviewed-db triage/reviewed_papers.json   --output-dir deep_audit/2026-W52
-```
 > PDF parsing uses `pypdf` when installed and falls back to `pdftotext` (`poppler-utils`); `.md`, `.txt`, and `.xml` files are also supported directly.
 
 ## 6. Hard Gates & Troubleshooting
 
 ### 6.1 Built-In Hard Gates (`validate_triage.py`)
-- **Wet-Lab Hard Scope Gate**: Only primary wet-lab methods translatable into construct/reaction/primer/probe/vector designers are accepted; pure bioinformatics pipelines, AI predictors, databases, or mechanism-only papers receive `preliminaryScore: 1`.
+- **Review criteria** are configured in the role Secrets. The validator checks structure and limits.
 - **Word Limits**: Pitch `summary <= 300`, Critique `<= 150`, Rebuttal `<= 200`, Verdict `rationale <= 100`.
-- **Shortlist Cap**: Default `shortlisted <= 3` per run (adjustable via `--max-shortlist`).
+- **Shortlist Cap**: Default `shortlisted <= 10` in the workflow (adjustable via `--max-shortlist`).
 
 ### 6.2 Common Issues
 - **No new files on `data/harvester`**: Verify `dry_run` was unchecked when running the Harvester workflow.
@@ -128,3 +112,39 @@ python3 scripts/run_deep_audit.py   --source dropbox   --dropbox-path /LabWeekly
   python3 scripts/validate_triage.py --stage verdict --file triage/04_verdict.json --critique-file triage/02_critiques.json --max-shortlist 3
   python3 scripts/validate_triage.py --render-digest --triage-dir triage --output triage/digest.md
   ```
+
+## 7. Human paper feedback
+
+The workflow `.github/workflows/issue_responder.yml` runs `scripts/issue_responder.py` on newly created Issue comments. Install it on the default branch. It shares the data-branch write queue with report publishing. The responder uses no model API keys or prompt secrets. Follow the [vault setup](../README.md#feedback) before recording votes or requesting status.
+
+Only GitHub Actions reports carrying `triage-digest` or `weekly-digest` are supported. The personal repository owner is allowed by default. Add trusted reviewers by numeric GitHub account ID in `PAPER_FEEDBACK_REVIEWERS`, separated by commas. On an organization repository, explicitly add the human reviewer IDs. The job checks current write permission and confirms the original comment still matches GitHub before applying changes.
+
+| Command | Effect |
+| --- | --- |
+| `approve #1` | Mark the first displayed paper positive |
+| `reject #2 -- optional reason` | Mark the second paper negative and save a reason |
+| `defer #3` | Mark a judgment pending and exclude it from the active export |
+| `clear #1` | Withdraw your current judgment while preserving its history |
+| `status` or `status #2` | Show your current judgments across reports for the displayed papers |
+| `help` | Show usage |
+
+Use a new comment for changes. Each command may start with `/`. Up to 50 decisions may be submitted together, one per line. Optional reasons follow ` -- ` and are limited to 500 characters. Invalid numbers, malformed commands or repeated papers reject the entire batch. A comment ID can only add one batch. Use read-only commands separately.
+
+The following files live only on `data/harvester`.
+
+- `feedback/issues/<issue-number>.json` freezes the displayed paper order, source identities, model decisions and scores with a fingerprint of the Issue body. A later same-day report cannot silently reassign the numbers. Old reports need a matching archive with structured pitches and verdicts. Modified or unresolvable reports should be republished before collecting feedback.
+- `feedback/encrypted/<comment-id>.json.age` stores one encrypted decision batch per comment. The latest creation time and comment ID determine each reviewer's decision for each paper. A paper is identified by DOI, then PMID, then normalized title.
+- `feedback/current.jsonl.age` contains the encrypted current positive and negative votes. The responder verifies this export against the event archive. A manual run of Literature Issue Feedback migrates the legacy JSONL files on the data branch. Earlier commits and comments remain readable to anyone with access.
+
+### Private adjustment and trust boundaries
+
+The repository variable `MEMORY_ADJUSTMENT_ENABLED` defaults to off. The responder remains independent of this switch. It reads the archive in `feedback-vault` and returns only the requester's status labels. Comments, replies, paper numbers and report order are visible to Issue readers.
+
+With adjustment enabled, separate GitHub-hosted jobs run for each non-mock review.
+
+1. A feedback job uses `FEEDBACK_PRIVATE_KEY` to read current decisions. For journals with at least three active votes, the signal is (positive count − negative count) / (total count + 4). Only this map is encrypted to `PREFERENCE_PUBLIC_KEY` for the preference jobs. Reasons, reviewer IDs and paper histories stay in the feedback job.
+2. A selection job in `preference-vault` uses `PREFERENCE_PRIVATE_KEY` to read the signal and optional `config/preferences.json.age`. The sum of matched topic weights, journal weight and weighted journal signal is limited to [−1, 1]. The highest scores fill the pool except for the configured share of random picks, rounded down. The output contains a source digest and sorted paper fingerprints.
+3. The review job receives no vault credentials. It exports allowlisted input files, checks the batch, shuffles the selected papers and sends only approved paper fields into the current review. Model prompts and stage context never include the decrypted profile, votes or signals.
+4. After review, a separate preference job adds the affinity to the final score or a weighted mean of the four rubric scores. Existing decision groups and tie-breakers are preserved. Only ordered pitch IDs leave that job. Publishing verifies a complete permutation and renders Markdown and HTML with the same order. Original verdicts and scores remain unchanged.
+
+Restrict each environment to the default branch and review changes to trusted code. Keep credentials in their respective environments. The ciphertext protects stored content. It cannot prevent inferences from the selection and ordering, hide Issue comments or protect against malicious changes to authorized workflow code. A failed vault step blocks the adjusted run. To disable adjustment explicitly, set the variable to `false`.

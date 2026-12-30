@@ -89,7 +89,7 @@ class TestL2L3L4L5Guards(unittest.TestCase):
         b64_c = base64.b64encode(canary.encode()).decode()
         self.assertFalse(sg.check_canary_and_prompt_leak(f"Encoded: {b64_c}", canary)[0])
 
-        with patch.dict(os.environ, {"STRICT_SECRET_PROMPTS":"0"}, clear=True):
+        with patch.dict(os.environ, {"GITHUB_ACTIONS":"true"}, clear=True):
             with self.assertRaises(RuntimeError):
                 sg.build_defensive_system_prompt("test")
             os.environ["DEFENSIVE_DIRECTIVE_SECRET"] = "TEST {role} {delimiter_tag}"
@@ -224,7 +224,7 @@ class TestRegressionSuiteV1AndV2(unittest.TestCase):
         self.assertNotIn("doi", bound[0]["sourceApiRef"])
         self.assertEqual(bound[0]["sourceApiRef"]["url"], "https://example.org/paper1")
 
-    def test_v2_step2_and_step3_receive_original_abstract_only_for_selected(self):
+    def test_searcher_reuses_pool_and_auditor_only_sees_selected_abstracts(self):
         from unittest.mock import patch
         p, c, r, v = rdp.build_mock_digest_data()
         p_one = [copy.deepcopy(p[0])]
@@ -264,7 +264,12 @@ class TestRegressionSuiteV1AndV2(unittest.TestCase):
             self.assertIn("UNIQUE_ABSTRACT_MARKER_A", seen_prompts[0])  # Step 1
             self.assertIn("UNIQUE_ABSTRACT_MARKER_A", seen_prompts[1])  # Step 2
             self.assertIn("UNIQUE_ABSTRACT_MARKER_A", seen_prompts[2])  # Step 3
-            self.assertNotIn("UNSELECTED_MARKER_B", seen_prompts[2])    # No leak of unselected paper
+            self.assertIn("UNIQUE_ABSTRACT_MARKER_A", seen_prompts[3])
+            self.assertNotIn("UNSELECTED_MARKER_B", seen_prompts[1])
+            self.assertIn("UNSELECTED_MARKER_B", seen_prompts[2])
+            self.assertNotIn("UNSELECTED_MARKER_B", seen_prompts[3])
+            self.assertIn('"max_pitches"', seen_prompts[2])
+            self.assertNotIn("fixture-pitch", seen_prompts[2])
 
     def test_v2_two_batch_cross_run_pending_queue_preserves_unreviewed_paper(self):
         from unittest.mock import patch
@@ -544,7 +549,7 @@ class TestRegressionSuiteV3(unittest.TestCase):
             self.assertEqual(p2, "Paper B")
 
     def test_v3_watchdog_rewrite_provenance_tagged_and_not_mislabeled(self):
-        """When Watchdog rewrites an abstract, Step 2 and Step 3 must tag sourceType=watchdog_rewritten."""
+        """Every stage must preserve Watchdog provenance without exposing the raw abstract."""
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)
             b = t / "latest.jsonl"
@@ -564,9 +569,9 @@ class TestRegressionSuiteV3(unittest.TestCase):
                     "--no-fetch-methods", "--google-search", "off",
                 ])
             self.assertEqual(rc, 0)
-            self.assertGreaterEqual(len(captured), 3)
-            step2_prompt, step3_prompt = captured[1], captured[2]
-            for prompt in (step2_prompt, step3_prompt):
+            self.assertEqual(len(captured), 4)
+            for prompt in captured:
+                self.assertNotIn("Original verbatim abstract text.", prompt)
                 self.assertIn("watchdog_rewritten", prompt)
                 self.assertIn("Watchdog canonicalized summary.", prompt)
                 self.assertNotIn("ORIGINAL PAPER ABSTRACTS (by pitchId, sanitized_primary):", prompt)

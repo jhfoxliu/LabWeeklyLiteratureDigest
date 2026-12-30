@@ -27,3 +27,12 @@ def paper_key(doi: Optional[str], title: Optional[str], pmid: object = None) -> 
     text = unicodedata.normalize("NFC", (title or "").lower())
     norm = "".join(c for c in text if c.isalnum())
     return "title:" + hashlib.sha256(norm.encode("utf-8")).hexdigest()[:16]
+
+
+def triage_key(doi: Optional[str], title: Optional[str]) -> str:
+    d = (doi or "").strip().lower()
+    if d:
+        d = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", d)
+        return f"doi:{d}"
+    t = re.sub(r"[^a-z0-9]+", "", (title or "").lower())
+    return f"title:{hashlib.sha256(t.encode('utf-8')).hexdigest()[:16]}"

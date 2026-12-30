@@ -20,7 +20,7 @@ class PrivatePrompts(unittest.TestCase):
                 env = dict(SETTINGS, STRICT_SECRET_PROMPTS="0")
                 env[name] = "  "
                 with self.subTest(name=name), patch.dict(os.environ, env, clear=True):
-                    with self.assertRaisesRegex(RuntimeError, name):
+                    with self.assertRaisesRegex(RuntimeError, "GitHub Actions" if name == "GITHUB_ACTIONS" else name):
                         pipeline.main(["--candidates", str(src), "--output-dir", tmp])
             client.assert_not_called()
 
@@ -36,14 +36,14 @@ class PrivatePrompts(unittest.TestCase):
             searcher, auditor, stages = pipeline.load_private_prompts()
             self.assertNotEqual(searcher, auditor)
             for key in stages:
-                result = pipeline.stage_input(key, stages, "<data/>", "fixture-focus")
-                self.assertIn("fixture-focus", result)
+                result = pipeline.stage_input(key, stages, "<data/>")
+                self.assertNotIn("fixture-focus", result)
                 for other in stages:
                     self.assertEqual(stages[other] in result, other == key)
 
     def test_literal_echo_is_blocked_without_exposing_value(self):
         marker = "private fixture only for this test"
-        with patch.dict(os.environ, dict(SETTINGS, DIGEST_LAB_FOCUS=marker), clear=True):
+        with patch.dict(os.environ, dict(SETTINGS, SEARCHER_SYSTEM_PROMPT=marker), clear=True):
             with self.assertRaises(RuntimeError) as error:
                 pipeline.check_private_output(marker, "pitch")
             self.assertNotIn(marker, str(error.exception))

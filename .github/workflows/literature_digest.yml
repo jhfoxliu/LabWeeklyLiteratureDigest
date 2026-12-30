@@ -85,10 +85,115 @@ concurrency:
   # Shares write lock with literature_harvester to prevent data/harvester push conflicts
   group: ${{ (github.event_name == 'workflow_dispatch' || vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true') && 'lab-weekly-literature-digest-data-write' || github.run_id }}
   cancel-in-progress: false
+  queue: max
 
 jobs:
+  memory-signal:
+    if: ${{ (github.event_name == 'workflow_dispatch' || (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch)) && vars.MEMORY_ADJUSTMENT_ENABLED == 'true' && inputs.mock_agents != true && !inputs.retry_report_id }}
+    environment: feedback-vault
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Prepare trusted code and pinned age dependency
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}" = "true"
+          gh auth setup-git
+          git clone -q --depth=1 --no-checkout "https://github.com/$GITHUB_REPOSITORY.git" repo-code
+          git -C repo-code fetch -q --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout -q --detach FETCH_HEAD
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes -r repo-code/config/requirements-vault.txt
+      - name: Read the encrypted feedback archive
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          remote="https://github.com/$GITHUB_REPOSITORY.git"
+          if git ls-remote --exit-code --heads "$remote" data/harvester >/dev/null; then
+            git clone -q --depth=1 --filter=blob:none --no-checkout --branch data/harvester --single-branch "$remote" repo-data
+            tree=$(git -C repo-data ls-tree --name-only HEAD -- feedback)
+            if [ -n "$tree" ]; then
+              git -C repo-data checkout HEAD -- feedback
+            fi
+          elif [ "$?" != 2 ]; then
+            exit 1
+          fi
+      - name: Encrypt aggregate for the preference job
+        env:
+          MEMORY_ADJUSTMENT_ENABLED: ${{ vars.MEMORY_ADJUSTMENT_ENABLED }}
+          FEEDBACK_PRIVATE_KEY: ${{ secrets.FEEDBACK_PRIVATE_KEY }}
+          PREFERENCE_PUBLIC_KEY: ${{ secrets.PREFERENCE_PUBLIC_KEY }}
+        run: python3 -B repo-code/scripts/memory_adjustment.py aggregate digest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: memory-signal-${{ github.run_id }}
+          path: signal.age
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
+  memory-select:
+    needs: memory-signal
+    environment: preference-vault
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Prepare trusted code and pinned age dependency
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}" = "true"
+          gh auth setup-git
+          git clone -q --depth=1 --no-checkout "https://github.com/$GITHUB_REPOSITORY.git" repo-code
+          git -C repo-code fetch -q --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout -q --detach FETCH_HEAD
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes -r repo-code/config/requirements-vault.txt
+      - uses: actions/download-artifact@v7
+        with:
+          name: memory-signal-${{ github.run_id }}
+          path: sealed
+      - name: Export public candidates and review state
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -B repo-code/scripts/review_inputs.py digest
+      - name: Select papers and discard private scores
+        env:
+          MEMORY_ADJUSTMENT_ENABLED: ${{ vars.MEMORY_ADJUSTMENT_ENABLED }}
+          PREFERENCE_PRIVATE_KEY: ${{ secrets.PREFERENCE_PRIVATE_KEY }}
+          LIMIT: ${{ inputs.max_candidates || vars.MAX_CANDIDATES || '100' }}
+          FORCE: ${{ inputs.force || false }}
+        run: python3 -B repo-code/scripts/memory_adjustment.py select digest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: memory-select-${{ github.run_id }}
+          path: select.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   digest-compute:
-    if: ${{ github.event_name == 'workflow_dispatch' || (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch) }}
+    needs: [memory-signal, memory-select]
+    if: >-
+      always() && !cancelled() &&
+      (github.event_name == 'workflow_dispatch' || (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch)) &&
+      (needs.memory-select.result == 'success' ||
+       (needs.memory-signal.result == 'skipped' && needs.memory-select.result == 'skipped'))
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -105,33 +210,31 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch "${{ github.ref_name }}" \
+          git clone --depth=1 --no-checkout \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
             repo-code
+          git -C repo-code fetch --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout --detach FETCH_HEAD
           git -C repo-code remote set-url origin "https://github.com/${{ github.repository }}.git"
-
-      - name: Checkout isolated data/harvester branch (read-only)
-        shell: bash
-        run: |
-          set -euo pipefail
-          OBJ_FMT=$(git -C repo-code rev-parse --show-object-format 2>/dev/null || echo "sha1")
-          mkdir -p repo-data
-          cd repo-data
-          git init --object-format="${OBJ_FMT}"
-          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
-          if git ls-remote --exit-code --heads origin data/harvester >/dev/null 2>&1; then
-            git fetch --depth=1 origin data/harvester
-            git checkout -B data/harvester origin/data/harvester
-          elif [ "${{ github.event_name }}" != workflow_run ]; then
-            echo "Run LabWeeklyLiteratureDigest Harvester before requesting a report." >&2
-            exit 1
-          fi
-          git remote set-url origin "https://github.com/${{ github.repository }}.git"
 
       - name: Set up Python 3.11
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
+      - uses: actions/download-artifact@v7
+        if: needs.memory-select.result == 'success'
+        with:
+          name: memory-select-${{ github.run_id }}
+          path: selection
+      - name: Export allowlisted inputs without the feedback store
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh auth setup-git
+          python3 -B repo-code/scripts/review_inputs.py digest
+
 
       - name: Run Weekly Digest Pipeline (Searcher <-> Auditor, read-only job)
         id: digest
@@ -154,7 +257,6 @@ jobs:
           SEARCHER_SYSTEM_PROMPT: ${{ secrets.DIGEST_SEARCHER_SYSTEM_PROMPT || secrets.SEARCHER_SYSTEM_PROMPT }}
           AUDITOR_SYSTEM_PROMPT: ${{ secrets.DIGEST_AUDITOR_SYSTEM_PROMPT || secrets.AUDITOR_SYSTEM_PROMPT }}
           DIGEST_STAGE_PROMPTS: ${{ secrets.DIGEST_STAGE_PROMPTS }}
-          DIGEST_LAB_FOCUS: ${{ secrets.DIGEST_LAB_FOCUS }}
           DEFENSIVE_DIRECTIVE_SECRET: ${{ secrets.LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET || secrets.DEFENSIVE_DIRECTIVE_SECRET }}
           CANARY_TOKEN: ${{ secrets.LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN || secrets.CANARY_TOKEN }}
           WATCHDOG_ENABLED: ${{ vars.WATCHDOG_ENABLED || '0' }}
@@ -163,6 +265,7 @@ jobs:
           WATCHDOG_MODEL: ${{ vars.WATCHDOG_MODEL || '' }}
           WATCHDOG_API_KEY: ${{ secrets.WATCHDOG_API_KEY }}
           WATCHDOG_SYSTEM_PROMPT: ${{ secrets.WATCHDOG_SYSTEM_PROMPT }}
+          USE_SELECTION: ${{ needs.memory-select.result == 'success' }}
           INPUT_FORCE: ${{ inputs.force || false }}
           INPUT_MOCK_AGENTS: ${{ inputs.mock_agents || false }}
           INPUT_RETRY_REPORT_ID: ${{ inputs.retry_report_id || '' }}
@@ -197,7 +300,8 @@ jobs:
           if [ "${{ github.event_name }}" = "workflow_run" ]; then
             UPSTREAM_ID="${{ github.event.workflow_run.id }}"
             PUBLISHED_ID="$(cat repo-data/digests/lab_weekly_literature_digest_run_id.txt 2>/dev/null | tr -d '[:space:]' || true)"
-            if [ "${PUBLISHED_ID}" != "${UPSTREAM_ID}" ]; then
+            BATCH="$(cat repo-data/candidates/published_run.txt 2>/dev/null || true)"
+            if [ "${PUBLISHED_ID}" != "${UPSTREAM_ID}" ] || [ "$BATCH" != "$UPSTREAM_ID:${{ github.event.workflow_run.run_attempt }}" ]; then
               echo "SKIP: Upstream harvester run ${UPSTREAM_ID} did not publish a new batch (latest_run_id=${PUBLISHED_ID:-none})."
               echo "report_id=" >> "${GITHUB_OUTPUT}"
               echo "produced=false" >> "${GITHUB_OUTPUT}"
@@ -230,6 +334,9 @@ jobs:
             "--log-level" "INFO"
           )
 
+          if [ "$USE_SELECTION" = "true" ]; then
+            ARGS+=("--selection" "selection/select.json")
+          fi
           if [ "${INPUT_FORCE}" = "true" ]; then
             ARGS+=("--force")
           fi
@@ -301,9 +408,57 @@ jobs:
           retention-days: 14
           if-no-files-found: ignore
 
+  memory-rank:
+    needs: [digest-compute, memory-select]
+    if: ${{ needs.digest-compute.outputs.produced == 'true' && needs.memory-select.result == 'success' }}
+    environment: preference-vault
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+      - name: Prepare trusted code and pinned age dependency
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "${{ github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}" = "true"
+          gh auth setup-git
+          git clone -q --depth=1 --no-checkout "https://github.com/$GITHUB_REPOSITORY.git" repo-code
+          git -C repo-code fetch -q --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout -q --detach FETCH_HEAD
+          python3 -m pip install --only-binary=:all: --no-deps --require-hashes -r repo-code/config/requirements-vault.txt
+      - uses: actions/download-artifact@v7
+        with:
+          name: memory-signal-${{ github.run_id }}
+          path: sealed
+      - uses: actions/download-artifact@v7
+        with:
+          name: digest-run-${{ github.run_number }}
+          path: incoming
+      - name: Compute display order without changing model scores
+        env:
+          MEMORY_ADJUSTMENT_ENABLED: ${{ vars.MEMORY_ADJUSTMENT_ENABLED }}
+          PREFERENCE_PRIVATE_KEY: ${{ secrets.PREFERENCE_PRIVATE_KEY }}
+        run: python3 -B repo-code/scripts/memory_adjustment.py rank digest
+      - uses: actions/upload-artifact@v7
+        with:
+          name: memory-rank-${{ github.run_id }}
+          path: rank.json
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 1
+
   publish-digest:
-    needs: digest-compute
-    if: ${{ inputs.dry_run != true && inputs.mock_agents != true && (needs.digest-compute.outputs.produced == 'true' || needs.digest-compute.outputs.state_changed == 'true' || needs.digest-compute.outputs.delivery_targets != '') }}
+    needs: [digest-compute, memory-select, memory-rank]
+    if: >-
+      always() && !cancelled() && needs.digest-compute.result == 'success' &&
+      (needs.memory-select.result == 'skipped' || needs.digest-compute.outputs.produced != 'true' || needs.memory-rank.result == 'success') &&
+      (inputs.dry_run != true && inputs.mock_agents != true && (needs.digest-compute.outputs.produced == 'true' || needs.digest-compute.outputs.state_changed == 'true' || needs.digest-compute.outputs.delivery_targets != ''))
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -315,9 +470,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch "${{ github.ref_name }}" \
+          git clone --depth=1 --no-checkout \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
             repo-code
+          git -C repo-code fetch --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout --detach FETCH_HEAD
 
       - name: Checkout isolated data/harvester branch
         shell: bash
@@ -338,6 +495,11 @@ jobs:
         with:
           python-version: "3.11"
 
+      - uses: actions/download-artifact@v7
+        if: needs.memory-rank.result == 'success'
+        with:
+          name: memory-rank-${{ github.run_id }}
+          path: order
       - name: Download staged digest artifacts (only when compute produced report or state changes)
         if: ${{ needs.digest-compute.outputs.has_artifact == 'true' }}
         uses: actions/download-artifact@v7
@@ -350,6 +512,7 @@ jobs:
         env:
           REPORT_ID: ${{ needs.digest-compute.outputs.report_id }}
           PRODUCED: ${{ needs.digest-compute.outputs.produced }}
+          USE_RANK: ${{ needs.memory-rank.result == 'success' }}
           MAX_PITCHES: ${{ inputs.max_pitches || vars.MAX_PITCHES || '20' }}
           MAX_MUST_READ: ${{ inputs.max_must_read || vars.MAX_MUST_READ || '5' }}
           # Email addresses are read strictly from GitHub Secrets (never repo files or Variables)
@@ -373,7 +536,12 @@ jobs:
 
           if [ "${PRODUCED}" = "true" ] && [ -n "${REPORT_ID}" ]; then
             OUT_DIR="repo-data/digests/${REPORT_ID}"
-            mkdir -p "${OUT_DIR}"
+            mkdir -p "$OUT_DIR"
+            if [ "$USE_RANK" = true ]; then
+              cp order/rank.json "$OUT_DIR/display_order.json"
+            else
+              rm -f "$OUT_DIR/display_order.json"
+            fi
             # Preserve any existing delivery_status.json on retry of an unsent report_id
             for f in 01_pitches.json 02_critiques.json 03_rebuttals.json 04_verdict.json report_meta.json; do
               cp -f "${STAGE_DIGESTS}/${REPORT_ID}/${f}" "${OUT_DIR}/${f}"
@@ -485,6 +653,7 @@ jobs:
                 [ -n "${MENTIONS}" ] && printf '\n---\n_Weekly Digest Notification:%s_\n' "${MENTIONS}" >> "${ISSUE_BODY_FILE}"
               fi
 
+              printf '\n\n---\nPaper feedback (report numbers): `approve #1` · `reject #2 -- reason` · `defer #3` · `clear #1` · `status` · `help`. Feedback is stored on the data branch.\n' >> "$ISSUE_BODY_FILE"
               ISSUE_TITLE="[LabWeeklyLiteratureDigest] Literature Report (${TARGET_ID})"
               set +e
               EXISTING_JSON=$(gh issue list --repo "${{ github.repository }}" --state all --search "${ISSUE_TITLE} in:title" --json number,title)
@@ -515,6 +684,7 @@ jobs:
                 fi
                 set -e
                 if [ "${ISSUE_RC}" -eq 0 ] && [ -n "${EXISTING_NUM}" ]; then
+                  python3 repo-code/scripts/issue_responder.py --root repo-data snapshot "$OUT_DIR" "$EXISTING_NUM" "$ISSUE_BODY_FILE"
                   echo "Delivered GitHub Issue #${EXISTING_NUM} for ${TARGET_ID}"
                   python3 - "${STATUS_FILE}" "${EXISTING_NUM}" << 'PYEOF'
           import json, sys
@@ -633,6 +803,7 @@ jobs:
             # Sync delivery_status.json after each target
             (
               cd repo-data
+              if [ -d feedback/issues ]; then git add -- feedback/issues/; fi
               git add "digests/${TARGET_ID}/delivery_status.json"
               git diff --cached --quiet || { git commit -m "chore(digest): record delivery status (${TARGET_ID})" && git push origin data/harvester; }
             )

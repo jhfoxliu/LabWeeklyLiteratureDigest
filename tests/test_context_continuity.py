@@ -56,9 +56,13 @@ class TestContextContinuity(unittest.TestCase):
         cards = "\n\nVERIFIED TIER-1 EVIDENCE CARDS:\n[{\"title\": \"Card 1\"}]"
 
         p3 = rtp.build_step3_prompt(
-            pitches, critiques, methods, pitch_abstracts=abstracts
+            pitches, critiques, methods, max_pitches=3,
+            candidates=[{"title": "Paper A", "abstract": abstracts["pitch_01"]},
+                        {"title": "Paper B", "abstract": "Comparison only"}],
         )
         self.assertIn("Original abstract text.", p3)
+        self.assertIn("Comparison only", p3)
+        self.assertEqual(json.loads(p3)["max_pitches"], 3)
         self.assertIn("20 mM Tris-HCl", p3)
 
         p4 = rtp.build_step4_prompt(
@@ -68,10 +72,14 @@ class TestContextContinuity(unittest.TestCase):
             max_shortlist=3,
             methods_excerpts=methods,
             proxy_cards_block=cards,
+            pitch_abstracts=abstracts,
         )
+        self.assertEqual(json.loads(p4)["abstracts"], abstracts)
+        self.assertNotIn("Comparison only", p4)
         self.assertIn("20 mM Tris-HCl", p4)
         self.assertIn("VERIFIED TIER-1 EVIDENCE CARDS", p4)
-        self.assertIn("Cross-check Searcher rebuttal claims", p4)
+        self.assertEqual(json.loads(p4)["stage"], "verdict")
+        self.assertEqual(json.loads(p4)["max_shortlist"], 3)
 
     def test_triage_run_validated_stage_accumulates_error_history(self):
         client = _FakeClient(["[]", "[]", '[{"ok": true}]'])

@@ -27,6 +27,11 @@ import json
 import re
 import sys
 from pathlib import Path
+
+if __package__:
+    from .review_inputs import report_order
+else:
+    from review_inputs import report_order
 from typing import Any, Dict, List, Optional, Sequence
 
 WORD_RE = re.compile(r"[A-Za-z0-9]+(?:[-'/][A-Za-z0-9]+)*")
@@ -307,6 +312,7 @@ def render_digest(triage_dir: Path) -> str:
         ),
         reverse=True,
     )
+    verdicts_sorted = report_order(triage_dir, verdicts_sorted)
 
     lines: List[str] = [
         f"# Editorial Triage & Study Digest ({triage_dir.resolve().name})",
@@ -390,6 +396,7 @@ def render_digest_html(triage_dir: Path) -> str:
         ),
         reverse=True,
     )
+    verdicts_sorted = report_order(triage_dir, verdicts_sorted)
 
     counts = {d: 0 for d in ("shortlisted", "needs_kernel_rfc", "deferred", "rejected")}
     for v in verdicts_sorted:

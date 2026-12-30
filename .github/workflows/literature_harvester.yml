@@ -50,6 +50,7 @@ concurrency:
   # Shares write lock with triage and vendor-watch to queue runs and prevent data/harvester push conflicts
   group: lab-weekly-literature-digest-data-write
   cancel-in-progress: false
+  queue: max
 
 jobs:
   harvest-and-clean:
@@ -63,9 +64,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch "${{ github.ref_name }}" \
+          git clone --depth=1 --no-checkout \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
             repo-code
+          git -C repo-code fetch --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout --detach FETCH_HEAD
           git -C repo-code remote set-url origin "https://github.com/${{ github.repository }}.git"
 
       - name: Checkout or initialize isolated data/harvester branch (read-only)
@@ -116,6 +119,7 @@ jobs:
             "--apis" "${INPUT_APIS}"
             "--days" "${INPUT_DAYS}"
             "--output-format" "${INPUT_OUTPUT_FORMAT}"
+            "--update-latest"
             "--output-dir" "repo-data/candidates"
             "--seen-db" "repo-data/candidates/seen_keys.txt"
             "--log-file" "run_logs/harvester.log"
@@ -139,36 +143,6 @@ jobs:
             ARGS+=("--digest-export" "run_logs/weekly")
           fi
           python3 "${ARGS[@]}"
-
-      - name: Update latest.* pointers for downstream Agents
-        if: ${{ inputs.dry_run != true }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd repo-data/candidates
-          for ext in jsonl md csv; do
-            newest=$(ls -1t candidates_*."${ext}" 2>/dev/null | head -n 1 || true)
-            if [ -n "${newest}" ]; then
-              cp -f "${newest}" "latest.${ext}"
-            fi
-          done
-          newest_sum=$(ls -1t run_summary_*.json 2>/dev/null | head -n 1 || true)
-          if [ -n "${newest_sum}" ]; then
-            cp -f "${newest_sum}" "latest_summary.json"
-          fi
-
-      - name: Run housekeeper (prune expired files & cap storage)
-        if: ${{ inputs.dry_run != true }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          python3 repo-code/scripts/housekeeper.py \
-            --candidates-dir repo-data/candidates \
-            --logs-dir run_logs \
-            --seen-db repo-data/candidates/seen_keys.txt \
-            --retain-days 60 \
-            --max-total-mb 100 \
-            --max-seen-keys 50000
 
       - name: Upload staged candidates & logs as artifact (14-day retention)
         if: always()
@@ -194,9 +168,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          git clone --depth=1 --branch "${{ github.ref_name }}" \
+          git clone --depth=1 --no-checkout \
             "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
             repo-code
+          git -C repo-code fetch --depth=1 origin "$GITHUB_SHA"
+          git -C repo-code checkout --detach FETCH_HEAD
 
       - name: Checkout or initialize isolated data/harvester branch
         shell: bash
@@ -224,8 +200,7 @@ jobs:
           name: harvester-stage-${{ github.run_number }}
           path: stage
 
-      - name: Prepare Python for optional weekly queue
-        if: ${{ vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' }}
+      - name: Prepare Python for housekeeping and optional weekly queue
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
@@ -241,13 +216,17 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [ -d stage/repo-data/candidates ]; then
-            mkdir -p repo-data/candidates
-            cp -rf stage/repo-data/candidates/. repo-data/candidates/
-          elif [ -d stage/candidates ]; then
-            mkdir -p repo-data/candidates
-            cp -rf stage/candidates/. repo-data/candidates/
-          fi
+          SRC=stage/repo-data/candidates
+          test -f "$SRC/latest.jsonl"
+          test -f "$SRC/latest_summary.json"
+          mkdir -p repo-data/candidates
+          cp -rf "$SRC/." repo-data/candidates/
+          # Prune in the publishing checkout so Git records the deletions.
+          python3 repo-code/scripts/housekeeper.py \
+            --candidates-dir repo-data/candidates --logs-dir stage/run_logs \
+            --seen-db repo-data/candidates/seen_keys.txt \
+            --retain-days 60 --max-total-mb 100 --max-seen-keys 50000
+          echo "$GITHUB_RUN_ID:$GITHUB_RUN_ATTEMPT" > repo-data/candidates/published_run.txt
           cd repo-data
           git add candidates/
           if [ -f digests/lab_weekly_literature_digest_run_id.txt ] && [ "$(cat digests/lab_weekly_literature_digest_run_id.txt)" = "${{ github.run_id }}" ]; then

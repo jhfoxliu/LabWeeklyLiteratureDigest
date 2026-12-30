@@ -41,6 +41,8 @@ SCRIPT_DIR = Path(__file__).resolve().parent
 if str(SCRIPT_DIR) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIR))
 
+from paper_identity import triage_key as paper_key
+from review_inputs import public_candidate, selected
 import validate_triage as vt
 import lab_weekly_literature_digest_security_gates as sg  # noqa: E402
 
@@ -77,15 +79,6 @@ def setup_logger(log_file: Optional[Path], level: str = "INFO") -> logging.Logge
         logger.addHandler(fh)
     return logger
 
-
-
-def paper_key(doi: Optional[str], title: Optional[str]) -> str:
-    d = (doi or "").strip().lower()
-    if d:
-        d = re.sub(r"^https?://(?:dx\.)?doi\.org/", "", d)
-        return f"doi:{d}"
-    t = re.sub(r"[^a-z0-9]+", "", (title or "").lower())
-    return f"title:{hashlib.sha256(t.encode('utf-8')).hexdigest()[:16]}"
 
 
 def load_reviewed_db(path: Optional[Path]) -> Dict[str, Dict[str, Any]]:
@@ -141,15 +134,13 @@ def extract_pitch_abstracts(
     pitches: List[Dict[str, Any]],
     candidates: List[Dict[str, Any]],
 ) -> Dict[str, str]:
-    """Map selected pitchId -> original sanitized candidate abstract for Step 3 rebuttal grounding."""
+    """Map bound pitch IDs to this run’s screened abstracts for the final review."""
     by_key: Dict[str, str] = {}
     for c in candidates:
         abs_txt = (c.get("abstract") or "").strip()
         if not abs_txt:
             continue
         by_key[paper_key(c.get("doi"), c.get("title"))] = abs_txt
-        if c.get("title"):
-            by_key[paper_key(None, c.get("title"))] = abs_txt
 
     out: Dict[str, str] = {}
     for p in pitches:
@@ -157,7 +148,7 @@ def extract_pitch_abstracts(
         if not pid:
             continue
         ref = p.get("sourceApiRef") or {}
-        abs_txt = by_key.get(paper_key(ref.get("doi"), p.get("title"))) or by_key.get(paper_key(None, p.get("title")))
+        abs_txt = by_key.get(paper_key(ref.get("doi"), p.get("title")))
         if abs_txt:
             out[pid] = abs_txt
     return out
@@ -217,22 +208,21 @@ class LLMClient:
                 with urllib.request.urlopen(req, timeout=self.timeout_sec) as resp:
                     return json.loads(resp.read().decode("utf-8"))
             except urllib.error.HTTPError as e:
-                err_body = e.read().decode("utf-8", errors="replace")[:400]
-                last_err = RuntimeError(f"HTTP {e.code} from {self.provider}: {err_body}")
+                last_err = RuntimeError(f"HTTP {e.code} from {self.provider}")
                 if e.code in (429, 500, 502, 503, 504) and attempt < 3:
                     wait = 2.0 * attempt
                     logger.warning("[%s] HTTP %d (attempt %d/3), retrying in %.1fs...", self.provider, e.code, attempt, wait)
                     time.sleep(wait)
                     continue
-                raise last_err
+                raise last_err from None
             except Exception as e:
                 last_err = e
                 if attempt < 3:
                     wait = 2.0 * attempt
-                    logger.warning("[%s] Request error (attempt %d/3): %s, retrying in %.1fs...", self.provider, attempt, e, wait)
+                    logger.warning("[%s] Request error (attempt %d/3): %s, retrying in %.1fs...", self.provider, attempt, type(e).__name__, wait)
                     time.sleep(wait)
                     continue
-                raise
+                raise RuntimeError(f"{self.provider} request failed ({type(e).__name__})") from None
         raise last_err or RuntimeError("LLM call failed")
 
     def _call_gemini(
@@ -263,7 +253,7 @@ class LLMClient:
         data = self._post_json(url, {"Content-Type": "application/json"}, payload, logger)
         candidates = data.get("candidates") or []
         if not candidates:
-            raise RuntimeError(f"Gemini returned no candidates: {json.dumps(data)[:300]}")
+            raise RuntimeError("Gemini returned no candidates")
         parts = (candidates[0].get("content") or {}).get("parts") or []
         return "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
 
@@ -288,7 +278,7 @@ class LLMClient:
         data = self._post_json(url, headers, payload, logger)
         choices = data.get("choices") or []
         if not choices:
-            raise RuntimeError(f"OpenAI-compatible API returned no choices: {json.dumps(data)[:300]}")
+            raise RuntimeError("OpenAI-compatible API returned no choices")
         return (choices[0].get("message") or {}).get("content") or ""
 
 
@@ -371,6 +361,7 @@ def run_validated_stage(
             stage_name, client.provider, client.model, use_google_search, attempt, max_retries + 1,
         )
         raw = client.generate(system_prompt, current_prompt, logger, use_google_search=use_google_search)
+        sg.guard_response(raw)
         try:
             parsed = extract_json_payload(raw)
         except Exception as e:
@@ -534,178 +525,88 @@ def enrich_methods_for_pitches(
     return excerpts
 
 
-# System prompts are intentionally omitted from source code and MUST be loaded from private Secrets:
-#   - SEARCHER_SYSTEM_PROMPT
-#   - AUDITOR_SYSTEM_PROMPT
-SEARCHER_SYSTEM = ""
-AUDITOR_SYSTEM = ""
+def candidate_title(c):
+    visible = sg.sanitize_text_gate3(str(c.get("title", "")))[0]
+    return sg.strip_llm_control_tokens_gate4(visible)[0][:300]
 
 
-def build_step1_prompt(candidates: List[Dict[str, Any]], max_pitches: int = 20) -> str:
-    return (
-        f"Task: Select up to {max_pitches} highest-value candidates from the candidate pool below and produce `01_pitches.json`.\n\n"
-        "LabWeeklyLiteratureDigest MOLECULAR-TECHNIQUE HARD SCOPE GATE (STRICT PLATFORM FIT):\n"
-        "- INCLUDE ONLY original wet-lab molecular biology techniques directly implementable as LabWeeklyLiteratureDigest sequence/construct/reaction "
-        "design plugins across these 5 core pillars:\n"
-        "  1) Sequence & Construct Engineering: cloning, DNA/RNA assembly, mutagenesis, CRISPR/Cas/base/prime editing constructs, "
-        "recombinase/integrase/transposase site rules.\n"
-        "  2) Nucleic Acid Modifications & Chemistry: site-specific DNA/RNA chemical or enzymatic modifications, phosphoramidite/sugar/"
-        "backbone/base edits, bioconjugation, IVT/capping/tailing/circularization rules.\n"
-        "  3) Oligo Hybridization & Primer/Probe Systems: PCR/isothermal primers, FISH/HCR/padlock/splint/toehold/molecular-beacon "
-        "probes, mismatch discrimination, hybridization kinetics, or nucleic-acid strand/origami design.\n"
-        "  4) Specialized Molecular-Biology Enzymes: novel or engineered nucleases, nickases, ligases, polymerases, reverse "
-        "transcriptases, deaminases, methyltransferases, recombinases, topoisomerases, or ribozymes/DNAzymes with actionable "
-        "sequence/motif/substrate/overhang rules.\n"
-        "  5) Molecular Topology & Structural Manipulation: circularization, nicking, supercoiling, branching, catenation, "
-        "sticky-end geometry, or actionable secondary-structure motifs (hairpins, G4, aptamers) directly mapped onto sequences.\n"
-        "- STRICTLY EXCLUDE (NEVER PITCH, EVEN IF SCIENTIFICALLY INTERESTING):\n"
-        "  * Protein folding/unfolding dynamics, conformational changes, allostery, cryo-EM/X-ray/NMR structural biology, "
-        "proteomics/PPI mapping, phase separation/condensates, or de novo protein/binder design lacking nucleic-acid sequence/"
-        "enzyme-substrate design rules.\n"
-        "  * Pure bioinformatics/computational tools (sequencing pipelines, alignment/variant callers, single-cell/spatial analysis, "
-        "AI/deep-learning predictors, databases/web servers).\n"
-        "  * Pure cellular/physiological/disease mechanism discoveries, microscopy/imaging stains, clinical cohorts, or hardware/"
-        "microfluidics/general materials unrelated to sequence-level molecular techniques.\n"
-        "- Quality over quota: If fewer than 3 candidates truly fit LabWeeklyLiteratureDigest's 5 pillars, output ONLY those that qualify (even 0 or 1). "
-        "NEVER pad with protein-folding, structural-biology, mechanism, or bioinformatics papers.\n"
-        "- VENUE REPUTATION PRIORITY (NOT IMPACT FACTOR): Among qualifying LabWeeklyLiteratureDigest molecular-technique papers, prioritize venues with "
-        "stronger molecular-biology peer-review rigor and wet-lab reproducibility reputation (e.g., Nature/Science/Cell/Nature Methods/"
-        "Nature Biotechnology/Molecular Cell/Nature Chemical Biology/NAR/JACS/Angewandte/Nature Protocols > respected specialist journals "
-        "like RNA/ACS Synthetic Biology/Cell Systems/Genome Research/Analytical Chemistry/PNAS > high-volume journals like Nature Communications/"
-        "Science Advances > unreviewed preprints like bioRxiv or lower-vetting venues). Always copy `journal` verbatim into `sourceApiRef.journal`.\n\n"
-        "- LabWeeklyLiteratureDigest PRODUCT-FIT & INTEGRATION MODE GATE (MANDATORY FOR EVERY PITCH):\n"
-        "  Before pitching any paper, explicitly answer WHY it belongs in LabWeeklyLiteratureDigest:\n"
-        "  1) Does it fill an unimplemented core LabWeeklyLiteratureDigest capability gap, or offer concrete high-upside future potential? (Do not pitch mere academic curiosity.)\n"
-        "  2) Should this be a version update to an EXISTING LabWeeklyLiteratureDigest feature (`\"existing_feature_update\"`—e.g., adding a new engineered enzyme/variant, "
-        "base-editor window, motif/overhang preset, or probe parameter to an existing designer) rather than a bloated standalone plugin (`\"new_plugin\"`)?\n"
-        "  Record your decision in `integrationMode` (`\"new_plugin\"` | `\"existing_feature_update\"`) and explain both points concisely in `digestJustification`.\n\n"
-        "HARD WORD LIMIT: Each pitch `summary` MUST be <= 300 English words.\n"
-        "Schema per item:\n"
-        '{"pitchId":"pitch_01","title":"...","sourceApiRef":{"api":"...","journal":"...","doi":"...","url":"..."},'
-        '"integrationMode":"existing_feature_update","digestJustification":"Why LabWeeklyLiteratureDigest needs this (core gap vs. potential) and why update vs. new plugin.",'
-        '"biochemRules":["rule 1","rule 2"],"needsKernelRfc":false,"demandSignal":"...","summary":"<= 300 words"}\n\n'
-        f"Candidate Pool JSON:\n{json.dumps(candidates, ensure_ascii=False)}"
-    )
+def bind_pitches(pitches, candidates):
+    """Require one unique source per pitch. Never use model-supplied source metadata."""
+    by_identity = {}
+    for c in candidates:
+        key = paper_key(c.get("doi"), c["title"])
+        by_identity.setdefault(key, []).append(c)
+    used = set()
+    for pitch in pitches:
+        ref = pitch["sourceApiRef"]
+        key = paper_key(ref.get("doi"), pitch["title"])
+        matches = by_identity.get(key, [])
+        if len(matches) != 1 or key in used:
+            raise ValueError("Unmatched, ambiguous or duplicate nomination")
+        c = matches[0]
+        if " ".join(c["title"].casefold().split()) != " ".join(pitch["title"].casefold().split()):
+            raise ValueError("Nomination title does not match candidate")
+        used.add(key)
+        pitch["title"] = c["title"]
+        source = {k: c[k] for k in ("doi", "url", "journal", "pmcid") if c.get(k)}
+        if c.get("sources"):
+            source["api"] = c["sources"][0]
+        if not source.get("doi") and not source.get("url"):
+            raise ValueError("Missing original source")
+        pitch["sourceApiRef"] = source
 
 
-def build_step2_prompt(pitches: List[Dict[str, Any]]) -> str:
-    return (
-        "Task: Critically evaluate EVERY pitch in `01_pitches.json` and produce `02_critiques.json`.\n\n"
-        "LabWeeklyLiteratureDigest HARD SCOPE AUTO-REJECT: LabWeeklyLiteratureDigest strictly serves nucleic-acid molecular techniques—sequence/construct engineering, "
-        "nucleic-acid modifications, oligo hybridization/primers/probes, specialized molecular-biology enzymes with sequence/substrate "
-        "rules, and molecular topology (circularization, nicking, supercoiling, overhangs, secondary structures).\n"
-        "If ANY pitch is off-topic—even if scientifically impressive—such as protein folding/conformational changes, structural "
-        "biology, proteomics, pure cellular/disease mechanism discoveries, pure bioinformatics/AI predictors, or hardware/materials "
-        "without actionable sequence/enzyme/oligo/topology design rules, assign `preliminaryScore: 1` and flag `SCOPE VIOLATION` immediately.\n\n"
-        "VENUE REPUTATION WEIGHTING (NOT IMPACT FACTOR): Factor `sourceApiRef.journal` peer-review rigor and molecular-biology "
-        "community reputation into your technical skepticism—apply stricter scrutiny to unreviewed preprints (bioRxiv) or lower-vetting "
-        "venues than to gold-standard peer-reviewed venues, without ever letting journal prestige excuse a SCOPE VIOLATION.\n\n"
-        "Scoring Scale (`preliminaryScore`, integer 1..5, 5 = best; revisable after rebuttal):\n"
-        "5=Exceptional LabWeeklyLiteratureDigest fit, 4=Strong LabWeeklyLiteratureDigest fit, 3=Borderline, 2=Weak, 1=Poor/Scope Violation.\n"
-        "LabWeeklyLiteratureDigest PRODUCT-FIT AUDIT: Challenge `digestJustification` and `integrationMode`—verify whether LabWeeklyLiteratureDigest genuinely needs this "
-        "(unimplemented core gap or clear upside potential) and flag if the Searcher over-proposes `new_plugin` when a simple "
-        "`existing_feature_update` (e.g., adding a new enzyme/variant/motif table entry) suffices.\n"
-        "For each pitch, raise 1 to 3 sharp blocking technical/product-fit questions (`Q1..Q3`).\n"
-        "HARD WORD LIMIT: For each pitch, `comment` + all `questions[].question` combined MUST be <= 150 English words.\n"
-        "Schema per item:\n"
-        '{"pitchId":"pitch_01","preliminaryScore":3,"questions":[{"id":"Q1","question":"..."}],"comment":"..."}\n\n'
-        f"01_pitches.json:\n{json.dumps(pitches, ensure_ascii=False)}"
-    )
+def publish_report(stage: Path, dest: Path, pool: Path, max_pitches: int, max_shortlist: int):
+    """Rebuild the report using only validated records and the published source batch."""
+    candidates = load_candidates_compact(pool, max_candidates=sys.maxsize)
+    for c in candidates:
+        c["title"] = candidate_title(c)
+    docs = {}
+    stages = (("pitch", "01_pitches.json"), ("critique", "02_critiques.json"),
+              ("rebuttal", "03_rebuttals.json"), ("verdict", "04_verdict.json"))
+    for name, filename in stages:
+        raw = vt.load_json(stage / filename)
+        errors, data = sg.validate_triage_hop(
+            name, raw, pitches=docs.get("pitch"), critiques=docs.get("critique"),
+            max_pitches=max_pitches, max_shortlist=max_shortlist,
+        )
+        if errors:
+            raise ValueError(f"Publication blocked by {name} validation")
+        if name == "pitch":
+            bind_pitches(data, candidates)
+            errors, data = sg.validate_triage_hop(name, data, max_pitches=max_pitches)
+            if errors:
+                raise ValueError("Invalid published source metadata")
+        elif {p["pitchId"] for p in data} != {p["pitchId"] for p in docs["pitch"]}:
+            raise ValueError(f"Incomplete {name} coverage")
+        docs[name] = data
+    dest.mkdir(parents=True, exist_ok=True)
+    for name, filename in stages:
+        (dest / filename).write_text(json.dumps(docs[name], ensure_ascii=False, indent=2), encoding="utf-8")
+    (dest / "digest.md").write_text(vt.render_digest(dest), encoding="utf-8")
+    (dest / "digest.html").write_text(vt.render_digest_html(dest), encoding="utf-8")
 
 
-def build_step3_prompt(
-    pitches: List[Dict[str, Any]],
-    critiques: List[Dict[str, Any]],
-    methods_excerpts: Dict[str, str],
-    pitch_abstracts: Optional[Dict[str, str]] = None,
-) -> str:
-    abstracts_block = (
-        f"\n\nOriginal Candidate Abstracts (by pitchId, sanitized; use facts stated here if omitted from pitch summary):\n"
-        f"{json.dumps(pitch_abstracts, ensure_ascii=False)}"
-        if pitch_abstracts
-        else ""
-    )
-    methods_block = (
-        f"\n\nOA Full-Text Methods Excerpts (by pitchId, use only facts stated here):\n{json.dumps(methods_excerpts, ensure_ascii=False)}"
-        if methods_excerpts
-        else ""
-    )
-    return (
-        "Task: Write a single-round, evidence-backed rebuttal (`03_rebuttals.json`) answering EVERY pitch and EVERY "
-        "blocking question (`Q1..Q3`) from `02_critiques.json` 1-to-1.\n\n"
-        "Rules:\n"
-        "- FULL-TEXT METHODS LOOKUP (WHEN SEARCH IS ENABLED, MAX 2 ATTEMPTS): When web/Google Search is enabled and "
-        "the full-text Methods excerpt for a pitch is not already provided below, you may make AT MOST 2 lookup attempts per pitch:\n"
-        "  1) Attempt 1 (Journal / Official Record): Target the original published paper (via DOI, title, publisher page, or PMC/Europe PMC) "
-        "to inspect its concrete Methods/protocol details.\n"
-        "  2) Attempt 2 (Preprint / OA Fallback — ONLY if Attempt 1 is paywalled or lacks Methods): Run ONE additional search specifically "
-        "for an open-access preprint or repository version of the same paper (bioRxiv, chemRxiv, medRxiv, Research Square, or PMC/Europe PMC, "
-        "using exact paper title + author) to retrieve full Methods/protocol parameters.\n"
-        "  Do NOT exceed 2 lookup attempts per pitch. If both are inaccessible or omit the requested parameter, fall back immediately to the "
-        "provided abstract/excerpt and clearly note when a parameter is sourced from a preprint rather than the peer-reviewed version.\n"
-        "- Cite the paper's DOI/URL (or retrieved full-text URL) in `evidenceUrl` for every answer.\n"
-        "- If a concern still cannot be resolved from the retrieved Methods or abstract/excerpt, concede honestly or narrow the MVP scope. "
-        "NEVER fabricate data, benchmarks, or URLs.\n"
-        "- HARD WORD LIMIT: For each pitch, `summary` + all `answers[].response` combined MUST be <= 200 English words.\n"
-        "Schema per item:\n"
-        '{"pitchId":"pitch_01","answers":[{"id":"Q1","response":"...","evidenceUrl":"https://doi.org/..."}],"summary":"..."}\n\n'
-        f"01_pitches.json:\n{json.dumps(pitches, ensure_ascii=False)}\n\n"
-        f"02_critiques.json:\n{json.dumps(critiques, ensure_ascii=False)}"
-        f"{abstracts_block}"
-        f"{methods_block}"
-    )
+def build_step1_prompt(candidates, max_pitches=20):
+    return json.dumps(dict(stage="pitch", candidates=candidates, max_pitches=max_pitches), ensure_ascii=False)
 
 
-def build_step4_prompt(
-    pitches: List[Dict[str, Any]],
-    critiques: List[Dict[str, Any]],
-    rebuttals: List[Dict[str, Any]],
-    max_shortlist: int,
-    methods_excerpts: Optional[Dict[str, str]] = None,
-    proxy_cards_block: str = "",
-) -> str:
-    methods_block = (
-        f"\n\nOA Full-Text Methods Excerpts (by pitchId, sanitized — cross-check Searcher claims against this):\n"
-        f"{json.dumps(methods_excerpts, ensure_ascii=False)}"
-        if methods_excerpts
-        else ""
-    )
-    return (
-        "Task: Issue your final Study Section verdict (`04_verdict.json`) for EVERY pitch.\n\n"
-        "Rules:\n"
-        "- Revise `preliminaryScore` into `finalScore` (integer 1..5, 5 = best) based on rebuttal evidence. "
-        "Cross-check Searcher rebuttal claims against the sanitized Methods excerpts and evidence cards below when present. "
-        "Any pitch failing the LabWeeklyLiteratureDigest Molecular-Technique Hard Scope Gate (e.g., protein folding/conformational changes, "
-        "structural biology, pure mechanism, or pure bioinformatics without actionable sequence/modification/oligo/enzyme/topology "
-        "design rules) MUST remain `finalScore: 1` and `\"rejected\"`.\n"
-        "- Assign `venueConfidence` (integer 1..5) based strictly on journal peer-review rigor & wet-lab community reputation "
-        "(NOT raw Impact Factor):\n"
-        "  5=Gold-standard molecular/methods venues (Nature, Science, Cell, Nature Methods, Nature Biotechnology, Molecular Cell, "
-        "Nature Chemical Biology, Nucleic Acids Research, JACS, Angewandte Chemie, Nature Protocols);\n"
-        "  4=Respected domain-specialist peer-reviewed journals (Cell Systems, Cell Chemical Biology, Genome Research, Genome Biology, "
-        "RNA, ACS Synthetic Biology, Chemical Science, Analytical Chemistry, PNAS, Bioconjugate Chemistry, The CRISPR Journal, Metabolic Engineering);\n"
-        "  3=Solid high-volume/broad or practical protocol journals (Nature Communications, Science Advances, STAR Protocols, "
-        "Molecular Therapy - Nucleic Acids, Synthetic Biology, Biotechnology and Bioengineering, BioTechniques);\n"
-        "  2=Unreviewed preprints (bioRxiv, chemRxiv, medRxiv) or lower-vetting peer-reviewed journals;\n"
-        "  1=Unverified, low-rigor, or questionable/predatory venues.\n"
-        "  When choosing among comparable technical candidates for the shortlist, prioritize higher `venueConfidence` (never override the Hard Scope Gate).\n"
-        "- Score 4-dimension integer rubric (1..5): `biochemClarity`, `kernelReadiness`, `userDemand`, `maintenanceSafety`.\n"
-        f"- HARD QUOTA GATE: Mark at most {max_shortlist} pitches as `\"shortlisted\"`. "
-        'Assign others `"needs_kernel_rfc"`, `"deferred"`, or `"rejected"`.\n'
-        "- HARD WORD LIMIT: Each `rationale` MUST be <= 100 English words and explicitly note why `finalScore` moved or held.\n"
-        "- Set `recommendedIntegration` to `\"new_plugin\"` (warrants a standalone LabWeeklyLiteratureDigest plugin), `\"existing_feature_update\"` "
-        "(should be shipped as a version/parameter update to an existing LabWeeklyLiteratureDigest feature rather than a new standalone plugin), or `\"none\"` (for rejected/deferred items).\n"
-        "Schema per item:\n"
-        '{"pitchId":"pitch_01","finalScore":4,"venueConfidence":5,"recommendedIntegration":"existing_feature_update",'
-        '"rubric":{"biochemClarity":5,"kernelReadiness":4,"userDemand":4,"maintenanceSafety":5},'
-        '"decision":"shortlisted","rationale":"..."}\n\n'
-        f"01_pitches.json:\n{json.dumps(pitches, ensure_ascii=False)}\n\n"
-        f"02_critiques.json:\n{json.dumps(critiques, ensure_ascii=False)}\n\n"
-        f"03_rebuttals.json:\n{json.dumps(rebuttals, ensure_ascii=False)}"
-        f"{methods_block}"
-        f"{proxy_cards_block}"
-    )
+def build_step2_prompt(pitches):
+    return json.dumps(dict(stage="critique", pitches=pitches), ensure_ascii=False)
 
+
+def build_step3_prompt(pitches, critiques, methods_excerpts, *, candidates, max_pitches):
+    return json.dumps(dict(stage="rebuttal", pitches=pitches, critiques=critiques,
+                           methods=methods_excerpts, candidates=candidates, max_pitches=max_pitches),
+                      ensure_ascii=False)
+
+
+def build_step4_prompt(pitches, critiques, rebuttals, max_shortlist,
+                       methods_excerpts=None, proxy_cards_block="", *, pitch_abstracts):
+    return json.dumps(dict(stage="verdict", pitches=pitches, critiques=critiques,
+                           rebuttals=rebuttals, max_shortlist=max_shortlist,
+                           methods=methods_excerpts, evidence=proxy_cards_block,
+                           abstracts=pitch_abstracts), ensure_ascii=False)
 
 
 def build_mock_triage_data() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]], List[Dict[str, Any]]]:
@@ -785,6 +686,7 @@ def build_mock_triage_data() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]
 
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="LabWeeklyLiteratureDigest Adversarial Triage Automated Adversarial Triage Orchestrator")
+    parser.add_argument("--selection", type=Path, help="Public batch selection manifest")
     parser.add_argument("--candidates", required=True, help="Path to candidates/latest.jsonl")
     parser.add_argument("--output-dir", required=True, help="Directory to write 01..04 JSONs and digest.md")
     parser.add_argument("--state-file", help="Optional path to last_triaged_sha256.txt for idempotency")
@@ -830,7 +732,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     reviewed_path = Path(args.reviewed_db) if args.reviewed_db else None
     reviewed_db = load_reviewed_db(reviewed_path)
 
-    all_candidates = load_candidates_compact(cand_path, max_candidates=args.max_candidates)
+    all_candidates = load_candidates_compact(cand_path, max_candidates=sys.maxsize if args.selection else args.max_candidates)
     if args.force or args.mock_agents:
         candidates = all_candidates
     else:
@@ -838,6 +740,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             c for c in all_candidates
             if not (reviewed_db.get(paper_key(c.get("doi"), c.get("title"))) or {}).get("stage2a_reviewed")
         ]
+    candidates = selected(candidates, args.selection, cand_path)[:args.max_candidates]
     skipped_cnt = len(all_candidates) - len(candidates)
     if skipped_cnt > 0:
         logger.info("Filtered out %d already-reviewed candidate(s) via reviewed_papers.json.", skipped_cnt)
@@ -851,7 +754,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.mock_agents:
         logger.info("[mock-agents] Skipping LLM API calls (0 tokens); validating mock 01..04 JSONs...")
         pitches, critiques, rebuttals, verdicts = build_mock_triage_data()
-        canary_token = os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN", "").strip()
+        canary_token = ""
         mock_allowed_urls = [
             ((p.get("sourceApiRef") or {}).get("url") or "") for p in pitches if isinstance(p, dict)
         ]
@@ -868,11 +771,12 @@ def main(argv: Optional[List[str]] = None) -> int:
         (out_dir / "03_rebuttals.json").write_text(json.dumps(rebuttals, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         (out_dir / "04_verdict.json").write_text(json.dumps(verdicts, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     else:
+        canary_token = sg.github_secrets.canary()
+        searcher_base_sys = sg.github_secrets.secret("SEARCHER_SYSTEM_PROMPT")
+        auditor_base_sys = sg.github_secrets.secret("AUDITOR_SYSTEM_PROMPT")
+        sg.github_secrets.directive()
         searcher = build_client("searcher", args.searcher_provider, args.searcher_model, args.searcher_thinking)
         auditor = build_client("auditor", args.auditor_provider, args.auditor_model, args.auditor_thinking)
-        canary_token = os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN", "").strip()
-        searcher_base_sys = sg.load_secret_or_file("SEARCHER_SYSTEM_PROMPT", required=True)
-        auditor_base_sys = sg.load_secret_or_file("AUDITOR_SYSTEM_PROMPT", required=True)
 
         # L1 + optional L2 Watchdog in-memory sanitization of candidate pool
         ingress_flt = sg.IngressSecurityFilter(max_chars=4000, max_per_domain_per_day=500, require_biotech_domain=False, enable_dedup=False)
@@ -883,15 +787,17 @@ def main(argv: Optional[List[str]] = None) -> int:
             res = ingress_flt.process(raw_blob, source_url=c.get("url") or "")
             if not res.accepted:
                 continue
-            c_clean = dict(c)
-            c_clean["title"] = sg.strip_llm_control_tokens_gate4(sg.sanitize_text_gate3(str(c.get("title", "")))[0])[0][:300]
+            c_clean = public_candidate(c)
+            c_clean["title"] = candidate_title(c)
             if watchdog.is_active:
                 ok_w, w_sum, _ = watchdog.rewrite_single(res.cleaned_text)
                 if not ok_w:
                     continue
                 c_clean["abstract"] = w_sum
+                c_clean["abstractSourceType"] = "watchdog_rewritten"
             else:
                 c_clean["abstract"] = res.cleaned_text
+                c_clean["abstractSourceType"] = "sanitized_primary"
             sanitized_candidates.append(c_clean)
         candidates = sanitized_candidates
         if not candidates:
@@ -902,12 +808,26 @@ def main(argv: Optional[List[str]] = None) -> int:
         step1_wrapped, step1_tag = sg.wrap_untrusted_text(
             build_step1_prompt(candidates, max_pitches=args.max_pitches)
         )
+        validate_pitch = sg.make_hardened_validator(
+            "pitch", max_pitches=args.max_pitches, canary_token=canary_token
+        )
+
+        def validate_bound_pitch(items):
+            errors = validate_pitch(items)
+            if errors:
+                return errors
+            try:
+                bind_pitches(items, candidates)
+            except (ValueError, KeyError, AttributeError, TypeError):
+                return ["Each nomination must match a unique candidate by title and DOI."]
+            return validate_pitch(items)
+
         pitches = run_validated_stage(
             "pitch",
             searcher,
             sg.build_defensive_system_prompt(searcher_base_sys, role="searcher", canary_token=canary_token, delimiter_tag=step1_tag),
             step1_wrapped,
-            sg.make_hardened_validator("pitch", max_pitches=args.max_pitches, canary_token=canary_token),
+            validate_bound_pitch,
             args.max_retries,
             logger,
             use_google_search=(args.google_search == "all"),
@@ -964,21 +884,16 @@ def main(argv: Optional[List[str]] = None) -> int:
                 allowed_evidence_urls.update(fetched_urls)
                 all_cards.extend(cards)
             if all_cards:
-                proxy_cards_block = (
-                    "\n\nVERIFIED TIER-1 EVIDENCE CARDS (L1+L2 Watchdog sanitized; cite ONLY these URLs or original paper DOIs):\n"
-                    + json.dumps(all_cards, ensure_ascii=False, indent=2)
-                )
+                proxy_cards_block = "\nEvidence: " + json.dumps(all_cards, ensure_ascii=False)
 
-        # Recover sanitized original abstracts for selected pitches so Searcher does not lose details from Step 1
-        pitch_abstracts = extract_pitch_abstracts(pitches, candidates)
-
-        # Step 3: Searcher 1-Round Rebuttal
+        # Reuse only this run's screened first-round pool, with a fresh envelope.
         step3_wrapped, step3_tag = sg.wrap_untrusted_text(
             build_step3_prompt(
                 pitches,
                 critiques,
                 methods_excerpts,
-                pitch_abstracts=pitch_abstracts,
+                candidates=candidates,
+                max_pitches=args.max_pitches,
             )
             + proxy_cards_block
         )
@@ -1000,6 +915,11 @@ def main(argv: Optional[List[str]] = None) -> int:
         (out_dir / "03_rebuttals.json").write_text(json.dumps(rebuttals, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
         # Step 4: Auditor Final Verdict (includes sanitized Methods excerpts & proxy evidence cards for cross-checking)
+        source_type = "watchdog_rewritten" if watchdog.is_active else "sanitized_primary"
+        pitch_abstracts = {
+            pid: {"text": text, "sourceType": source_type}
+            for pid, text in extract_pitch_abstracts(pitches, candidates).items()
+        }
         step4_wrapped, step4_tag = sg.wrap_untrusted_text(
             build_step4_prompt(
                 pitches,
@@ -1008,6 +928,7 @@ def main(argv: Optional[List[str]] = None) -> int:
                 args.max_shortlist,
                 methods_excerpts=methods_excerpts,
                 proxy_cards_block=proxy_cards_block,
+                pitch_abstracts=pitch_abstracts,
             )
         )
         verdicts = run_validated_stage(

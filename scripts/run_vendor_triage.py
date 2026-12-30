@@ -86,8 +86,7 @@ def _post_json_with_retry(
             with urllib.request.urlopen(req, timeout=timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as e:
-            err_body = e.read().decode("utf-8", errors="replace")[:400]
-            last_err = RuntimeError(f"HTTP {e.code} from {provider_label}: {err_body}")
+            last_err = RuntimeError(f"HTTP {e.code} from {provider_label}")
             if e.code in (429, 500, 502, 503, 504) and attempt < max_attempts:
                 wait = 2.0 * attempt
                 print(
@@ -96,18 +95,18 @@ def _post_json_with_retry(
                 )
                 time.sleep(wait)
                 continue
-            raise last_err
+            raise last_err from None
         except Exception as e:
             last_err = e
             if attempt < max_attempts:
                 wait = 2.0 * attempt
                 print(
-                    f"[run_vendor_triage] {provider_label} request error (attempt {attempt}/{max_attempts}): {e}, retrying in {wait:.1f}s...",
+                    f"[run_vendor_triage] {provider_label} request error (attempt {attempt}/{max_attempts}): {type(e).__name__}, retrying in {wait:.1f}s...",
                     file=sys.stderr,
                 )
                 time.sleep(wait)
                 continue
-            raise
+            raise RuntimeError(f"{provider_label} request failed ({type(e).__name__})") from None
     raise last_err or RuntimeError(f"{provider_label} call failed")
 
 
@@ -135,8 +134,9 @@ def _call_llm_json(system_prompt: str, user_prompt: str, model: str, api_key: st
         )
         choices = data.get("choices") or []
         if not choices:
-            raise RuntimeError(f"OpenAI-compatible API returned no choices: {json.dumps(data)[:300]}")
+            raise RuntimeError("OpenAI-compatible API returned no choices")
         text = (choices[0].get("message") or {}).get("content") or ""
+        sg.guard_response(text)
         return _extract_json_object(text)
 
     if not api_key:
@@ -164,10 +164,11 @@ def _call_llm_json(system_prompt: str, user_prompt: str, model: str, api_key: st
     )
     candidates = data.get("candidates") or []
     if not candidates:
-        raise RuntimeError(f"Gemini returned no candidates: {json.dumps(data)[:300]}")
+        raise RuntimeError("Gemini returned no candidates")
     parts = (candidates[0].get("content") or {}).get("parts") or []
     # Filter out Gemini thinking parts (p.get("thought") == True) before JSON parsing
     text = "".join(p.get("text", "") for p in parts if isinstance(p, dict) and not p.get("thought"))
+    sg.guard_response(text)
     return _extract_json_object(text)
 
 
@@ -199,6 +200,7 @@ def _call_and_validate_vendor_hop(
             errs = [f"vendor_{stage_label}: output was not a valid JSON object ({e})."]
             cleaned = None
         else:
+            sg.guard_response(json.dumps(doc, ensure_ascii=False))
             raw_preview = json.dumps(doc, ensure_ascii=False)[:4000]
             errs, cleaned = validator_fn(doc)
 
@@ -325,7 +327,6 @@ def render_vendor_digest_md(
         "",
         f"- **Generated**: `{utc_now_iso()}`",
         f"- **New Vendor Items Evaluated**: `{len(verdicts)}` (`shortlisted`: {len(shortlisted)}, other: {len(others)})",
-        "- **Reply Commands (Maintainers Only)**: Comment `/approve <item_id>`, `/defer <item_id>`, `/reject <item_id>`, or `/mode <item_id> existing_feature_update|new_plugin` below to update the registry and trigger the next stage.",
         "",
         "## Summary Table",
         "| Item ID | Vendor | Decision | Mode | Score | Title |",
@@ -363,7 +364,6 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--candidates", required=True, help="Path to vendor_new.jsonl")
     p.add_argument("--output-dir", required=True, help="Directory for triage outputs")
     p.add_argument("--registry-dir", required=True, help="Path to unified registry/")
-    p.add_argument("--prompts-file", default=str(SCRIPT_DIR.parent / "docs" / "vendor_triage_prompts.md"))
     p.add_argument("--max-pitches", type=int, default=10)
     p.add_argument("--max-retries", type=int, default=2, help="Max repair retries for recoverable schema/JSON errors")
     p.add_argument("--run-tag", default=utc_now_iso()[:10])
@@ -393,7 +393,7 @@ def main(argv: list[str] | None = None) -> int:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    canary_token = os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN", "").strip()
+    canary_token = "" if args.mock_agents else sg.github_secrets.canary()
     monitor = sg.SecurityEventMonitor(
         out_dir / "security_events.jsonl",
         canary_token=canary_token,
@@ -416,7 +416,8 @@ def main(argv: list[str] | None = None) -> int:
             monitor.emit("L4_VERDICT_BLOCKED", stage="vendor_verdict", severity="error", details={"errors": v_errs})
             raise RuntimeError(f"Vendor verdicts failed L4 security validation: {v_errs}")
     else:
-        prompt_spec = sg.load_secret_or_file("VENDOR_TRIAGE_PROMPTS", Path(args.prompts_file), required=True)
+        prompt_spec = sg.github_secrets.secret("VENDOR_TRIAGE_PROMPTS")
+        sg.github_secrets.directive()
         api_key = ("" if os.getenv("LLM_PROVIDER", "").lower() == "openai" else os.environ.get("GEMINI_API_KEY", ""))
         use_openai = bool(os.getenv("OPENAI_API_KEY") and not api_key)
         s_model = os.environ.get("SEARCHER_MODEL") or os.environ.get("LLM_MODEL") or ("gpt-6.2-sol" if use_openai else "gemini-helium")
@@ -456,6 +457,7 @@ def main(argv: list[str] | None = None) -> int:
                     fh.write("produced=false\n")
             return 0
 
+        allowed_item_ids = {it["item_id"] for it in clean_items}
         llm_clean_items = [{fk: fv for fk, fv in it.items() if not str(fk).startswith("_")} for it in clean_items]
         vendor_wrapped, s_tag = sg.wrap_untrusted_text(json.dumps(llm_clean_items, ensure_ascii=False, indent=2))
         searcher_user = (
@@ -487,11 +489,7 @@ def main(argv: list[str] | None = None) -> int:
         if pitched_sources:
             auditor_untrusted_blob += f"\n\n{sources_header}\n{json.dumps(pitched_sources, ensure_ascii=False, indent=2)}"
         pitches_wrapped, a_tag = sg.wrap_untrusted_text(auditor_untrusted_blob)
-        auditor_user = (
-            "Cross-verify every Searcher claim (digestJustification, biochemicalRules, integrationMode, summary) "
-            "against the Original Vendor Item Records inside the untrusted data block below; penalize unsupported extrapolations or omitted limitations.\n\n"
-            f"UNTRUSTED INPUT DATA:\n{pitches_wrapped}"
-        )
+        auditor_user = f"Stage: verdict\n{pitches_wrapped}"
         v_errs, verdict_doc = _call_and_validate_vendor_hop(
             "verdict",
             sg.build_defensive_system_prompt(
@@ -516,6 +514,7 @@ def main(argv: list[str] | None = None) -> int:
     verdict_path = out_dir / "04_verdict.json"
     digest_path = out_dir / "vendor_digest.md"
 
+    (out_dir / "reviewed_ids.json").write_text(json.dumps(sorted(allowed_item_ids)), encoding="utf-8")
     pitches_path.write_text(json.dumps(pitches_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     verdict_path.write_text(json.dumps(verdict_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     digest_path.write_text(render_vendor_digest_md(pitches_doc, verdict_doc, args.run_tag), encoding="utf-8")
@@ -530,12 +529,14 @@ def main(argv: list[str] | None = None) -> int:
         },
     )
 
-    if args.skip_registry_write:
-        print(f"[run_vendor_triage] Compute-only completed: {len(new_items)} new items validated -> {digest_path}")
+    if args.skip_registry_write or args.mock_agents:
+        print(f"[run_vendor_triage] Compute-only completed: {len(allowed_item_ids)} of {len(new_items)} reviewed -> {digest_path}")
     else:
-        # Register all newly discovered vendor items + ingest verdicts into unified registry
+        # Leave entries outside this review batch pending.
         db = RegistryDB(args.registry_dir)
         for it in new_items:
+            if it["item_id"] not in allowed_item_ids:
+                continue
             db.register_item(
                 source_type="vendor",
                 raw_id=it["item_id"],

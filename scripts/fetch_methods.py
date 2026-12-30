@@ -59,13 +59,26 @@ def extract_methods_from_xml(xml_bytes: bytes, max_words: int = 1200) -> str:
     return combined
 
 
+MAX_XML_BYTES = 16 * 1024 * 1024
+
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def fetch_xml(url: str, timeout: int = 25) -> bytes:
+    if not re.fullmatch(r"https://www\.ebi\.ac\.uk/europepmc/webservices/rest/(?:PMC|PPR)[0-9]+/fullTextXML", url):
+        raise ValueError("Expected a Europe PMC full-text URL")
     req = urllib.request.Request(
         url,
         headers={"User-Agent": "LabWeeklyLiteratureDigest-Harvester/1.2 (EuropePMC Methods Extractor)"},
     )
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        return resp.read()
+    with urllib.request.build_opener(_NoRedirect()).open(req, timeout=timeout) as resp:
+        data = resp.read(MAX_XML_BYTES + 1)
+        if len(data) > MAX_XML_BYTES:
+            raise ValueError("XML response too large")
+        return data
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:

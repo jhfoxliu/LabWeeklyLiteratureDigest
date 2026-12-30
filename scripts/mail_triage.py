@@ -10,9 +10,10 @@ import tempfile
 
 if __package__:
     from .send_email import recipient_id, send_report
+    from . import delivery_state as ds
 else:
     from send_email import recipient_id, send_report
-from weekly_digest.scripts import delivery_state as ds
+    import delivery_state as ds
 
 
 def checkpoint(root, path):

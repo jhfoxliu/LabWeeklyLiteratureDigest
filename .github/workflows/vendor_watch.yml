@@ -103,7 +103,7 @@ jobs:
 
           ARGS=(
             "repo-code/scripts/harvest_vendors.py"
-            "--config" "repo-code/scripts/vendor_watch_config.json"
+            "--config" "repo-code/config/vendor_watch_config.json"
             "--registry-dir" "repo-data/registry"
             "--out-all" "stage/candidates/vendor_all.jsonl"
             "--out-new" "stage/candidates/vendor_new.jsonl"

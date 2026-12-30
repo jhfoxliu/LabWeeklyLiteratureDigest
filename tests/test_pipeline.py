@@ -707,7 +707,7 @@ class TestRegressionSuiteV4(unittest.TestCase):
 
     def test_v4_workflow_static_guards_for_retry_state_sync_and_channel_isolation(self):
         """Workflow must gate download-artifact on has_artifact, sync state_changed, and skip 'skipped' channels."""
-        wf_text = (Path(__file__).resolve().parent.parent.parent / ".github" / "workflows" / "literature_digest.yml").read_text(encoding="utf-8")
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "literature_digest.yml").read_text(encoding="utf-8")
         self.assertIn("has_artifact == 'true'", wf_text)
         self.assertIn("state_changed == 'true'", wf_text)
         self.assertIn('if [ "${ISSUE_STATUS}" = "pending" ] || [ "${ISSUE_STATUS}" = "failed" ]; then', wf_text)
@@ -966,7 +966,7 @@ class TestRegressionSuiteV5(unittest.TestCase):
 
     def test_v5_workflow_email_secrets_no_plaintext_and_revision_isolation(self):
         """Workflow must source EMAIL_TO/EMAIL_FROM from secrets only, store only opaque rcpt IDs, and isolate force-reeval revisions."""
-        wf_text = (Path(__file__).resolve().parent.parent.parent / ".github" / "workflows" / "literature_digest.yml").read_text(encoding="utf-8")
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "literature_digest.yml").read_text(encoding="utf-8")
         self.assertIn("secrets.EMAIL_TO", wf_text)
         self.assertIn("secrets.EMAIL_FROM", wf_text)
         self.assertNotIn("vars.EMAIL_TO", wf_text)
@@ -1156,7 +1156,7 @@ class TestRegressionSuiteV7(unittest.TestCase):
 
     def test_v7_workflow_single_send_invocation_and_no_legacy_override(self):
         """Workflow must invoke send_email.py strictly once, have no legacy inline status override, and support unresolved_recipients recovery."""
-        wf_text = (Path(__file__).resolve().parent.parent.parent / ".github" / "workflows" / "literature_digest.yml").read_text(encoding="utf-8")
+        wf_text = (REPO_ROOT / ".github" / "workflows" / "literature_digest.yml").read_text(encoding="utf-8")
         self.assertEqual(wf_text.count('"repo-code/scripts/send_email.py"'), 1)
         self.assertEqual(wf_text.count("delivery_state.py record-result"), 1)
         self.assertNotIn('st["email_status"] = "sent"', wf_text)

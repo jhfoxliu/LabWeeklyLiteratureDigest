@@ -30,7 +30,7 @@ on:
         required: false
         default: ""
       profile:
-        description: "Optional Profile JSON path (leave blank to auto-load scripts/harvester_config.json)"
+        description: "Optional Profile JSON path (leave blank to auto-load config/harvester_config.json)"
         required: false
         default: ""
       output_format:
@@ -235,7 +235,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python3 repo-code/weekly_digest/scripts/ingest_lab_weekly_literature_digest.py --root repo-data --batch stage/run_logs/weekly --run-id "${{ github.run_id }}"
+          python3 repo-code/scripts/ingest_lab_weekly_literature_digest.py --root repo-data --batch stage/run_logs/weekly --run-id "${{ github.run_id }}"
 
       - name: Sync staged candidates & push to isolated data/harvester branch
         shell: bash

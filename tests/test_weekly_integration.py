@@ -24,7 +24,7 @@ class Integration(unittest.TestCase):
         self.batch = self.root / "weekly"
         self.data = self.root / "data"
         self.state = self.data / "digests"
-        self.weekly = ROOT / "weekly_digest" / "scripts"
+        self.weekly = ROOT / "scripts"
         settings = patch.dict(os.environ, {"SMTP_USER": "bot@example.org", "SMTP_PASS": "offline",
                                           "SMTP_HOST": "smtp.invalid", "SMTP_PORT": "465",
                                           "EMAIL_FROM": "", "EMAIL_TO": "a@example.org,b@example.org"})

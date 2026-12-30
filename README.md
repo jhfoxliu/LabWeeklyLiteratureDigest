@@ -94,7 +94,7 @@ Optionally set `DIGEST_LAB_FOCUS` to a short description of your priorities, exc
 2. To check prompt configuration locally, export the shared role secrets, defensive directive, and stage JSON in a private shell. Run the following command from the repository root. It checks presence and JSON structure without printing prompt values or contacting a provider. For digest-specific overrides, export their values under the shared role names for this local check.
 
    ```shell
-   python -c "from weekly_digest.scripts.run_digest_pipeline import load_private_prompts; load_private_prompts(); print('Prompt configuration OK')"
+   python -c "from scripts.run_digest_pipeline import load_private_prompts; load_private_prompts(); print('Prompt configuration OK')"
    ```
 
 3. To test real model output, run **LabWeeklyLiteratureDigest Independent Review** with `dry_run` enabled, `mock_agents` disabled, and a small candidate limit. Use nonconfidential test inputs. This sends data to the provider and can incur charges. Review the generated artifact before enabling publication.
@@ -110,7 +110,7 @@ The original LabWeeklyLiteratureDigest triage workflow retains its existing publ
 
 ## 2. Run the literature digest
 
-1. Edit `scripts/harvester_config.json` to choose sources, journals, and keywords (see [Configure upstream harvesting & filtering](#configure-upstream-harvesting--filtering) below).
+1. Edit `config/harvester_config.json` to choose sources, journals, and keywords (see [Configure upstream harvesting & filtering](#configure-upstream-harvesting--filtering) below).
 2. Open **Actions → LabWeeklyLiteratureDigest Harvester → Run workflow** and select the default branch.
 3. Keep `jsonl` in the output formats. For a live run, leave `dry_run` unchecked and click **Run workflow**.
 4. After a successful harvest, **LabWeeklyLiteratureDigest Triage & Digest** runs automatically. Look for the `triage-digest` label under **Issues**, or open the `data/harvester` branch to browse the reports.
@@ -119,7 +119,7 @@ The harvester runs every Monday at 02:00 UTC (10:00 Beijing time). If the candid
 
 ### Configure upstream harvesting & filtering
 
-Before any LLM prompt or `DIGEST_LAB_FOCUS` runs, `scripts/fetch_candidates.py` applies a zero-token upstream filter defined in `scripts/harvester_config.json`. Prompts only select from papers that pass this layer—if a topic is missing from the API queries or `positive_keywords`, or matches `exclude_keywords`, it will never reach `candidates/latest.jsonl`.
+Before any LLM prompt or `DIGEST_LAB_FOCUS` runs, `scripts/fetch_candidates.py` applies a zero-token upstream filter defined in `config/harvester_config.json`. Prompts only select from papers that pass this layer—if a topic is missing from the API queries or `positive_keywords`, or matches `exclude_keywords`, it will never reach `candidates/latest.jsonl`.
 
 ```json
 {
@@ -200,7 +200,7 @@ In a public repository, anyone may be able to read the data branch and Issues. K
 
 ## 5. Use optional workflows
 
-- **Vendor monitoring.** Set the `VENDOR_TRIAGE_PROMPTS` secret and edit `scripts/vendor_watch_config.json`. Run **LabWeeklyLiteratureDigest Vendor Tool Watch** manually or wait for the Tuesday run at 02:00 UTC (10:00 Beijing time). Find the report at `vendor_triage/<run_tag>/vendor_digest.md` on the data branch.
+- **Vendor monitoring.** Set the `VENDOR_TRIAGE_PROMPTS` secret and edit `config/vendor_watch_config.json`. Run **LabWeeklyLiteratureDigest Vendor Tool Watch** manually or wait for the Tuesday run at 02:00 UTC (10:00 Beijing time). Find the report at `vendor_triage/<run_tag>/vendor_digest.md` on the data branch.
 - **Watchdog.** Set `WATCHDOG_ENABLED=1`, choose a `WATCHDOG_PROVIDER`, and add the `WATCHDOG_SYSTEM_PROMPT` secret. To use a separate API key, add `WATCHDOG_API_KEY`.
 
 ## 6. Run locally
@@ -220,7 +220,6 @@ python scripts/send_email.py --md digest.md --html digest.html --subject "LabWee
 ```shell
 python -m py_compile scripts/*.py tests/*.py
 python -m unittest discover -s tests -v
-python -m unittest discover -s weekly_digest/tests -v
 ```
 
 ### First-run smoke tests on GitHub Actions

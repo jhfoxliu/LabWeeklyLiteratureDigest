@@ -137,7 +137,7 @@ class TestEndToEndMockPipelines(unittest.TestCase):
             r1 = subprocess.run(
                 [
                     sys.executable, str(SCRIPTS_DIR / "harvest_vendors.py"),
-                    "--config", str(SCRIPTS_DIR / "vendor_watch_config.json"),
+                    "--config", str(SCRIPTS_DIR.parent / "config" / "vendor_watch_config.json"),
                     "--registry-dir", str(reg),
                     "--out-all", str(v_all),
                     "--out-new", str(v_new),

@@ -22,7 +22,7 @@ LabWeeklyLiteratureDigest uses a **GitOps Airgap (zero dedicated servers) + Thre
 - `.github/workflows/literature_triage.yml`: Automated Adversarial Triage & weekly digest Issue workflow (triggered after Harvester succeeds).
 - `.github/workflows/vendor_watch.yml`: Scheduled reagent vendor release monitoring & triage workflow.
 - `scripts/fetch_candidates.py`: 5-source literature harvester (pure Python stdlib).
-- `scripts/harvester_config.json`: 30 target journals, API queries, positive wet-lab keywords, and exclusion rules.
+- `config/harvester_config.json`: 30 target journals, API queries, positive wet-lab keywords, and exclusion rules.
 - `scripts/housekeeper.py`: Rolling retention and cache/log cleanup script.
 - `scripts/validate_triage.py`: 4-stage schema, Study Section scoring, and word-count validator + `digest.md` renderer.
 - `scripts/fetch_methods.py`: Deterministic Europe PMC OA full-text XML Methods extractor.

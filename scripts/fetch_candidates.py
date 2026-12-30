@@ -1058,11 +1058,11 @@ def parse_date_range(start_str: Optional[str], end_str: Optional[str], days: int
 
 
 def load_config(config_path: Optional[str]) -> Tuple[Dict[str, Any], Optional[Path]]:
-    """Load standalone JSON config (prefers --config/--profile, otherwise auto-loads harvester_config.json in the same directory)."""
+    """Load standalone JSON config (prefers --config/--profile, otherwise auto-loads config/harvester_config.json)."""
     if config_path:
         path = Path(config_path)
         return json.loads(path.read_text(encoding="utf-8")), path
-    default_path = Path(__file__).resolve().parent / "harvester_config.json"
+    default_path = Path(__file__).resolve().parent.parent / "config" / "harvester_config.json"
     if default_path.exists():
         return json.loads(default_path.read_text(encoding="utf-8")), default_path
     return {}, None
@@ -1100,7 +1100,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--days", type=int, default=7, help="Lookback days when --start-date is omitted (default: 7)")
     parser.add_argument(
         "--config", "--profile", dest="config",
-        help="Path to standalone JSON config (default: harvester_config.json alongside script)",
+        help="Path to standalone JSON config (default: config/harvester_config.json)",
     )
     parser.add_argument("--issns", help="Override Crossref/OpenAlex journal ISSN list (comma-separated)")
     parser.add_argument("--query", help="Query string for PubMed / Europe PMC / OpenAlex")

@@ -321,7 +321,7 @@ def harvest_vendors(
 
 def main(argv: list[str] | None = None) -> int:
     p = argparse.ArgumentParser(description="LabWeeklyLiteratureDigest Vendor Tool Harvester (0 LLM Tokens)")
-    p.add_argument("--config", default=str(SCRIPT_DIR / "vendor_watch_config.json"))
+    p.add_argument("--config", default=str(SCRIPT_DIR.parent / "config" / "vendor_watch_config.json"))
     p.add_argument("--registry-dir", default="registry")
     p.add_argument("--out-all", default="candidates/vendor_all.jsonl")
     p.add_argument("--out-new", default="candidates/vendor_new.jsonl")

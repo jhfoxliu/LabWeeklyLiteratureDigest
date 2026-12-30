@@ -216,7 +216,7 @@ jobs:
           INPUT_FILE=repo-data/digests/lab_weekly_literature_digest_input.jsonl
           if [ ! -f "$INPUT_FILE" ]; then INPUT_FILE=repo-data/candidates/latest.jsonl; fi
           ARGS=(
-            "repo-code/weekly_digest/scripts/run_digest_pipeline.py"
+            "repo-code/scripts/run_digest_pipeline.py"
             "--candidates" "$INPUT_FILE"
             "--output-dir" "stage/current_run"
             "--state-file" "stage/digests/last_digested_sha256.txt"
@@ -245,7 +245,7 @@ jobs:
             BASE_REPORT_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["report_id"])' stage/current_run/report_meta.json)
             # If this logical report_id has ANY prior external delivery activity (full, partial, failed, or uncertain),
             # preserve the original archive untouched and allocate a new revision ID (_rev2, _rev3, ...).
-            NEW_REPORT_ID=$(python3 repo-code/weekly_digest/scripts/delivery_state.py resolve-revision \
+            NEW_REPORT_ID=$(python3 repo-code/scripts/delivery_state.py resolve-revision \
               --digests-root "repo-data/digests" --base-id "${BASE_REPORT_ID}" --force "${INPUT_FORCE}")
             if [ "${NEW_REPORT_ID}" != "${BASE_REPORT_ID}" ]; then
               python3 - "stage/current_run/report_meta.json" "${NEW_REPORT_ID}" "${BASE_REPORT_ID}" << 'PYEOF'
@@ -286,7 +286,7 @@ jobs:
           echo "has_artifact=${HAS_ARTIFACT}" >> "${GITHUB_OUTPUT}"
 
           # Collect newly produced report plus any archived reports with auto-retryable (pending/failed) channels
-          TARGETS=$(python3 repo-code/weekly_digest/scripts/delivery_state.py collect-targets \
+          TARGETS=$(python3 repo-code/scripts/delivery_state.py collect-targets \
             --digests-root "repo-data/digests" --new-id "${NEW_REPORT_ID}")
           echo "delivery_targets=${TARGETS}" >> "${GITHUB_OUTPUT}"
 
@@ -379,27 +379,27 @@ jobs:
               cp -f "${STAGE_DIGESTS}/${REPORT_ID}/${f}" "${OUT_DIR}/${f}"
             done
 
-            python3 repo-code/weekly_digest/scripts/security_gates.py validate-hop \
+            python3 repo-code/scripts/security_gates.py validate-hop \
               --stage pitch --file "${OUT_DIR}/01_pitches.json" \
               --max-pitches "${MAX_PITCHES}"
-            python3 repo-code/weekly_digest/scripts/security_gates.py validate-hop \
+            python3 repo-code/scripts/security_gates.py validate-hop \
               --stage critique --file "${OUT_DIR}/02_critiques.json" \
               --pitch-file "${OUT_DIR}/01_pitches.json"
-            python3 repo-code/weekly_digest/scripts/security_gates.py validate-hop \
+            python3 repo-code/scripts/security_gates.py validate-hop \
               --stage rebuttal --file "${OUT_DIR}/03_rebuttals.json" \
               --critique-file "${OUT_DIR}/02_critiques.json"
-            python3 repo-code/weekly_digest/scripts/security_gates.py validate-hop \
+            python3 repo-code/scripts/security_gates.py validate-hop \
               --stage verdict --file "${OUT_DIR}/04_verdict.json" \
               --critique-file "${OUT_DIR}/02_critiques.json" \
               --max-shortlist "${MAX_MUST_READ}"
             # Deterministically re-render digest.md and digest.html from validated JSONs
-            python3 repo-code/weekly_digest/scripts/validate_digest.py --render-digest \
+            python3 repo-code/scripts/validate_digest.py --render-digest \
               --triage-dir "${OUT_DIR}" --output "${OUT_DIR}/digest.md"
             cp -f "${OUT_DIR}/digest.md" repo-data/digests/latest_digest.md
             cp -f "${OUT_DIR}/digest.html" repo-data/digests/latest_digest.html
 
             # Freeze per-report eligible channels in delivery_status.json using schema-v2 allowlisted opaque IDs ONLY
-            python3 repo-code/weekly_digest/scripts/delivery_state.py init-status \
+            python3 repo-code/scripts/delivery_state.py init-status \
               --status-file "${OUT_DIR}/delivery_status.json" \
               --report-id "${REPORT_ID}" \
               --open-issue "${OPEN_ISSUE}"
@@ -565,11 +565,11 @@ jobs:
                 echo "Skipping SMTP email for ${TARGET_ID}: SMTP credentials not configured."
               else
                 # Migrate/sanitize legacy state and resolve opaque recipient IDs without expanding original scope
-                ATTEMPT_IDS=$(python3 repo-code/weekly_digest/scripts/delivery_state.py select-attempts \
+                ATTEMPT_IDS=$(python3 repo-code/scripts/delivery_state.py select-attempts \
                   --status-file "${STATUS_FILE}" --allow-uncertain "${ALLOW_UNCERTAIN_RETRY}" --allow-unresolved "${ALLOW_UNRESOLVED_RETRY}")
                 if [ -n "${ATTEMPT_IDS}" ]; then
                   # Persist 'uncertain' with allowlisted schema-v2 opaque IDs ONLY before sending
-                  python3 repo-code/weekly_digest/scripts/delivery_state.py mark-inflight \
+                  python3 repo-code/scripts/delivery_state.py mark-inflight \
                     --status-file "${STATUS_FILE}" --attempt-ids "${ATTEMPT_IDS}"
                   (
                     cd repo-data
@@ -611,7 +611,7 @@ jobs:
                   MAIL_RC=$?
                   set -e
 
-                  python3 repo-code/weekly_digest/scripts/delivery_state.py record-result \
+                  python3 repo-code/scripts/delivery_state.py record-result \
                     --status-file "${STATUS_FILE}" \
                     --result-file "${RESULT_FILE}" \
                     --rc "${MAIL_RC}" \

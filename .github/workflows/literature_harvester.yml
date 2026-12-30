@@ -47,7 +47,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Shares write lock with triage, vendor-watch, and issue-responder to queue runs and prevent data/harvester push conflicts
+  # Shares write lock with triage and vendor-watch to queue runs and prevent data/harvester push conflicts
   group: lab-weekly-literature-digest-data-write
   cancel-in-progress: false
 
@@ -96,13 +96,13 @@ jobs:
 
       - name: Run literature harvester (0 LLM Token)
         env:
-          LAB_WEEKLY_LITERATURE_DIGEST_HARVESTER_MAILTO: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_HARVESTER_MAILTO || vars.OGL_HARVESTER_MAILTO) || 'LabWeeklyLiteratureDigest-harvester@users.noreply.github.com' }}
+          LAB_WEEKLY_LITERATURE_DIGEST_HARVESTER_MAILTO: ${{ vars.LAB_WEEKLY_LITERATURE_DIGEST_HARVESTER_MAILTO || 'LabWeeklyLiteratureDigest-harvester@users.noreply.github.com' }}
           NCBI_API_KEY: ${{ secrets.NCBI_API_KEY }}
           INPUT_APIS: ${{ inputs.apis || 'crossref,europepmc,biorxiv,pubmed,openalex' }}
           INPUT_DAYS: ${{ inputs.days || '7' }}
           INPUT_START_DATE: ${{ inputs.start_date || '' }}
           INPUT_END_DATE: ${{ inputs.end_date || '' }}
-          WEEKLY_ENABLED: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) == 'true' }}
+          WEEKLY_ENABLED: ${{ vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' }}
           INPUT_PROFILE: ${{ inputs.profile || '' }}
           INPUT_OUTPUT_FORMAT: ${{ inputs.output_format || 'jsonl,md,csv' }}
           INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
@@ -225,13 +225,13 @@ jobs:
           path: stage
 
       - name: Prepare Python for optional weekly queue
-        if: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) == 'true' }}
+        if: ${{ vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' }}
         uses: actions/setup-python@v6
         with:
           python-version: "3.11"
 
       - name: Queue the exact harvested batch for weekly review
-        if: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) == 'true' }}
+        if: ${{ vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' }}
         shell: bash
         run: |
           set -euo pipefail
@@ -250,7 +250,7 @@ jobs:
           fi
           cd repo-data
           git add candidates/
-          if [ -f digests/ogl_run_id.txt ] && [ "$(cat digests/ogl_run_id.txt)" = "${{ github.run_id }}" ]; then
+          if [ -f digests/lab_weekly_literature_digest_run_id.txt ] && [ "$(cat digests/lab_weekly_literature_digest_run_id.txt)" = "${{ github.run_id }}" ]; then
             git add digests/
           fi
           if git diff --cached --quiet; then

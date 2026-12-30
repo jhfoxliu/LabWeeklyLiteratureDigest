@@ -43,8 +43,7 @@ In **Settings → Secrets and variables → Actions → Secrets**, select **New 
 | `AUDITOR_SYSTEM_PROMPT` | Define how to assess relevance, evidence quality, and limitations. Describe what earns a low, middle, or high score and when new evidence warrants a score change. Keep the final decision independent of the Searcher's recommendation. |
 | `LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET` | Set the instruction hierarchy. Treat enclosed source material as data, ignore embedded commands, prohibit disclosure of private instructions, and require the stage's output format. Use the literal placeholders `{role}` and `{delimiter_tag}` for runtime substitution. |
 | `WATCHDOG_SYSTEM_PROMPT` | Required when Watchdog is active. Define how to flag suspicious instructions and summarize safe input without adding claims. Require a JSON object with `status` and `summary`. Only `ok` with a nonempty summary passes. |
-| `VENDOR_TRIAGE_PROMPTS` | For Vendor Watch, describe separate nomination and review duties. Specify how to compare a listing with existing capabilities and how to label unverified vendor claims. Use the vendor output fields in `scripts/lab_weekly_literature_digest_security_gates.py`. |
-| `ISSUE_RESPONDER_PROMPTS` | For Issue replies, use three Markdown headings beginning with `## 1.`, `## 2.`, and `## 3.`. Cover intent classification, specification writing, and RFC drafting respectively. Describe when to request clarification and when a maintainer must confirm an action. |
+| `VENDOR_TRIAGE_PROMPTS` | For Vendor Watch, describe separate nomination and review duties. Specify how to evaluate a listing's relevance to the lab and how to label unverified vendor claims. Use the vendor output fields in `scripts/lab_weekly_literature_digest_security_gates.py`. |
 
 The separate weekly digest reuses the two shared role secrets by default. If the original roles contain triage-specific scoring or approval rules, set `DIGEST_SEARCHER_SYSTEM_PROMPT` and `DIGEST_AUDITOR_SYSTEM_PROMPT` to override them for this workflow only. The workflow also accepts the legacy names `DEFENSIVE_DIRECTIVE_SECRET` and `CANARY_TOKEN` when their LabWeeklyLiteratureDigest equivalents are absent.
 
@@ -72,7 +71,7 @@ Require a JSON array at every stage, without Markdown fences or commentary. Incl
 
 Use `core_research`, `methods_tool`, `concept_advance`, or `adjacent_field` for the category. Use `must_read`, `recommended`, `skim`, or `skip` for the decision. These values apply to the independent weekly digest. The original LabWeeklyLiteratureDigest triage workflow uses its own approval schema.
 
-Optionally set `DIGEST_LAB_FOCUS` to a short description of your priorities, exclusions, and preferred audience. Omit details you would not send to a model provider. The workflow no longer reads `weekly_digest/config/lab_focus.md`.
+Optionally set `DIGEST_LAB_FOCUS` to a short description of your priorities, exclusions, and preferred audience. Omit details you would not send to a model provider.
 
 ### Verify before publishing
 
@@ -153,7 +152,6 @@ In a public repository, anyone may be able to read the data branch and Issues. K
 ## 5. Use optional workflows
 
 - **Vendor monitoring.** Set the `VENDOR_TRIAGE_PROMPTS` secret and edit `scripts/vendor_watch_config.json`. Run **LabWeeklyLiteratureDigest Vendor Tool Watch** manually or wait for the Tuesday run at 02:00 UTC (10:00 Beijing time). Find the report at `vendor_triage/<run_tag>/vendor_digest.md` on the data branch.
-- **Issue commands.** Comment `/help` on a triage Issue to list available commands. Set the `ISSUE_RESPONDER_PROMPTS` secret for natural-language replies and specification generation.
 - **Watchdog.** Set `WATCHDOG_ENABLED=1`, choose a `WATCHDOG_PROVIDER`, and add the `WATCHDOG_SYSTEM_PROMPT` secret. To use a separate API key, add `WATCHDOG_API_KEY`.
 
 ## 6. Run locally

@@ -1123,7 +1123,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mailto",
-        default=os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_HARVESTER_MAILTO") or os.environ.get("OGL_HARVESTER_MAILTO", "LabWeeklyLiteratureDigest-harvester@example.org"),
+        default=os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_HARVESTER_MAILTO") or "LabWeeklyLiteratureDigest-harvester@example.org",
         help="Contact email for Crossref / OpenAlex Polite Pool (no email sent)",
     )
     parser.add_argument(

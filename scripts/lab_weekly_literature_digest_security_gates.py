@@ -7,7 +7,6 @@ Aligned with:
   - scripts/harvest_vendors.py & scripts/fetch_candidates.py (L1 Gate 1–5 ingress)
   - scripts/run_triage_pipeline.py & scripts/validate_triage.py (L2 Watchdog, L3 Proxy, L4 01..04 JSON, L5 Prompt)
   - scripts/run_vendor_triage.py (L1/L2/L4/L5 vendor triage)
-  - scripts/issue_responder.py (L1/L5 comment hygiene & canary check)
 
 Pure Python 3.10+ standard library (zero external dependencies). Designed to run in-memory
 without writing untrusted plaintext intermediate files.
@@ -212,7 +211,7 @@ STAGE_KEY_WHITELISTS: Dict[str, frozenset[str]] = {
         "title",
         "sourceApiRef",
         "integrationMode",
-        "oglJustification",
+        "digestJustification",
         "biochemRules",
         "needsKernelRfc",
         "demandSignal",
@@ -274,7 +273,7 @@ VENDOR_KEY_WHITELISTS: Dict[str, frozenset[str]] = {
         "title",
         "url",
         "integrationMode",
-        "oglJustification",
+        "digestJustification",
         "biochemicalRules",
         "biochemRules",
         "needsKernelRfc",
@@ -307,7 +306,7 @@ FIELD_MAX_CHARS: Dict[str, int] = {
     "id": 32,
     "title": 300,
     "demandSignal": 400,
-    "oglJustification": 1200,
+    "digestJustification": 1200,
     "summary": 2500,
     "comment": 1500,
     "question": 600,
@@ -755,7 +754,7 @@ class WatchdogClient:
             or ""
         ).strip()
         self.base_url = (base_url or os.environ.get("WATCHDOG_BASE_URL") or os.environ.get("OPENAI_BASE_URL") or "https://api.openai.com/v1").rstrip("/")
-        self.canary_token = (canary_token or os.environ.get("WATCHDOG_CANARY_TOKEN") or os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or os.environ.get("OGL_CANARY_TOKEN") or "").strip()
+        self.canary_token = (canary_token or os.environ.get("WATCHDOG_CANARY_TOKEN") or os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or "").strip()
         self._explicit_system_prompt = (system_prompt or "").strip()
         self.system_prompt = ""
         if self.enabled:
@@ -881,7 +880,7 @@ def build_defensive_system_prompt(
     Zero prompt text is stored in the public repository (fail-closed if Secret is missing).
     Supports optional {delimiter_tag} and {role} placeholders inside the private Secret.
     """
-    directive = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET", "").strip() or os.getenv("OGL_DEFENSIVE_DIRECTIVE_SECRET", "").strip() or load_secret_or_file("LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET", required=True))
+    directive = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET", "").strip() or load_secret_or_file("LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET", required=True))
     tag_hint = f"<{delimiter_tag}>...</{delimiter_tag}>" if delimiter_tag else "<EXT_xxxx>...</EXT_xxxx>"
     directive = directive.replace("{delimiter_tag}", tag_hint).replace("{role}", role)
     canary_block = f"\n[{canary_token}]" if canary_token else ""
@@ -1177,20 +1176,6 @@ def validate_vendor_triage_hop(
         errors.append(f"vendor_verdict: shortlisted count {shortlisted} exceeds hard cap ({max_shortlist}).")
 
     return errors, cleaned
-
-
-def sanitize_issue_comment(comment_body: str, max_chars: int = 2000) -> Tuple[str, List[str]]:
-    """L1/L4 sanitizer for GitHub Issue comments before LLM natural-language parsing."""
-    notes: List[str] = []
-    raw = (comment_body or "").strip()
-    if len(raw) > max_chars:
-        raw = raw[:max_chars]
-        notes.append(f"truncated_to_{max_chars}_chars")
-    cleaned, g3 = sanitize_text_gate3(raw)
-    notes.extend(g3)
-    cleaned, g4 = strip_llm_control_tokens_gate4(cleaned)
-    notes.extend(g4)
-    return cleaned, notes
 
 
 def make_hardened_validator(

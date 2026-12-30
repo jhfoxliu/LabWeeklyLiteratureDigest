@@ -834,7 +834,6 @@ def build_defensive_system_prompt(
     delimiter_tag: str = "",
 ) -> str:
     directive = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET", "").strip()
-                 or os.getenv("OGL_DEFENSIVE_DIRECTIVE_SECRET", "").strip()
                  or os.getenv("DEFENSIVE_DIRECTIVE_SECRET", "").strip())
     if not directive:
         raise RuntimeError("Missing required Secret LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET")

@@ -444,13 +444,13 @@ def build_client(
 def check_private_output(raw, stage):
     """Block literal echoes before saving a response or feeding a retry."""
     names = ("SEARCHER_SYSTEM_PROMPT", "AUDITOR_SYSTEM_PROMPT",
-             "DEFENSIVE_DIRECTIVE_SECRET", "OGL_DEFENSIVE_DIRECTIVE_SECRET",
+             "DEFENSIVE_DIRECTIVE_SECRET",
              "LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET",
              "DIGEST_LAB_FOCUS", "WATCHDOG_SYSTEM_PROMPT")
     phrases = [os.getenv(k, "") for k in names]
     if os.getenv("DIGEST_STAGE_PROMPTS"):
         phrases.extend(json.loads(os.environ["DIGEST_STAGE_PROMPTS"]).values())
-    canary = os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or os.getenv("OGL_CANARY_TOKEN") or os.getenv("CANARY_TOKEN") or ""
+    canary = os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or os.getenv("CANARY_TOKEN") or ""
     safe, reason = sg.check_canary_and_prompt_leak(raw, canary, phrases)
     if not safe:
         raise RuntimeError(f"{stage} response blocked ({reason})")
@@ -467,6 +467,7 @@ def run_validated_stage(
     use_google_search: bool = False,
 ) -> Any:
     current_prompt = user_prompt
+    error_history: List[str] = []
     for attempt in range(1, max_retries + 2):
         logger.info(
             "[%s] Calling %s (%s, google_search=%s) attempt %d/%d...",
@@ -491,10 +492,18 @@ def run_validated_stage(
         if attempt > max_retries:
             raise RuntimeError(f"Stage '{stage_name}' failed validation after {max_retries + 1} attempts")
 
+        error_history.append(f"Attempt {attempt}: " + "; ".join(errors[:8]))
         err_block = "\n".join(f"- {e}" for e in errors)
+        hist_block = (
+            "\n\nEARLIER ATTEMPT ERRORS (DO NOT RE-INTRODUCE):\n"
+            + "\n".join(f"- {h}" for h in error_history[:-1])
+            if len(error_history) > 1
+            else ""
+        )
         current_prompt = (
             f"{user_prompt}\n\n"
-            f"PREVIOUS OUTPUT FAILED DETERMINISTIC VALIDATION:\n{err_block}\n\n"
+            f"PREVIOUS OUTPUT FAILED DETERMINISTIC VALIDATION:\n{err_block}"
+            f"{hist_block}\n\n"
             f"Previous invalid output (fix ALL errors above and return ONLY the corrected valid JSON array):\n{raw[:6000]}"
         )
     raise RuntimeError(f"Stage '{stage_name}' exhausted retries.")
@@ -861,7 +870,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     if args.mock_agents:
         logger.info("[mock-agents] Skipping LLM API calls (0 tokens); validating mock 01..04 JSONs...")
         pitches, critiques, rebuttals, verdicts = build_mock_digest_data()
-        canary_token = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or os.getenv("OGL_CANARY_TOKEN") or os.getenv("CANARY_TOKEN") or "").strip()
+        canary_token = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or os.getenv("CANARY_TOKEN") or "").strip()
         mock_allowed_urls = [
             ((p.get("sourceApiRef") or {}).get("url") or "") for p in pitches if isinstance(p, dict)
         ]
@@ -881,7 +890,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         searcher_base_sys, auditor_base_sys, stages = load_private_prompts()
         searcher = build_client("searcher", args.searcher_provider, args.searcher_model, args.searcher_thinking)
         auditor = build_client("auditor", args.auditor_provider, args.auditor_model, args.auditor_thinking)
-        canary_token = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or os.getenv("OGL_CANARY_TOKEN") or os.getenv("CANARY_TOKEN") or "").strip()
+        canary_token = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or os.getenv("CANARY_TOKEN") or "").strip()
         # L1 + optional L2 Watchdog screening across the full eligible queue until max_candidates
         # valid papers are collected (prevents head-of-line blocking). Permanent rejections are
         # quarantined; transient Watchdog errors are deferred to the back of pending_queue.
@@ -1106,11 +1115,13 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         (out_dir / "03_rebuttals.json").write_text(json.dumps(rebuttals, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-        # Step 4: Auditor Final Verdict (wrap ONLY untrusted JSON payloads)
+        # Step 4: Auditor Final Verdict (wrap ONLY untrusted JSON payloads; include evidence excerpts for cross-checking)
         step4_data_blob = (
             f"01_pitches.json:\n{json.dumps(pitches, ensure_ascii=False)}\n\n"
             f"02_critiques.json:\n{json.dumps(critiques, ensure_ascii=False)}\n\n"
             f"03_rebuttals.json:\n{json.dumps(rebuttals, ensure_ascii=False)}"
+            + (f"\n\n{methods_header}\n{json.dumps(methods_excerpts, ensure_ascii=False)}" if methods_excerpts else "")
+            + proxy_cards_block
         )
         step4_data_wrapped, step4_tag = sg.wrap_untrusted_text(step4_data_blob)
         step4_wrapped = stage_input("verdict", stages, step4_data_wrapped, lab_focus_md, max_must_read=args.max_must_read)

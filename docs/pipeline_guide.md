@@ -21,7 +21,6 @@ LabWeeklyLiteratureDigest uses a **GitOps Airgap (zero dedicated servers) + Thre
 - `.github/workflows/literature_harvester.yml`: Scheduled Stage 1 literature harvesting workflow (weekly Monday 02:00 UTC).
 - `.github/workflows/literature_triage.yml`: Automated Adversarial Triage & weekly digest Issue workflow (triggered after Harvester succeeds).
 - `.github/workflows/vendor_watch.yml`: Scheduled reagent vendor release monitoring & triage workflow.
-- `.github/workflows/issue_responder.yml`: Automated maintainer Issue responder workflow.
 - `scripts/fetch_candidates.py`: 5-source literature harvester (pure Python stdlib).
 - `scripts/harvester_config.json`: 30 target journals, API queries, positive wet-lab keywords, and exclusion rules.
 - `scripts/housekeeper.py`: Rolling retention and cache/log cleanup script.
@@ -31,7 +30,6 @@ LabWeeklyLiteratureDigest uses a **GitOps Airgap (zero dedicated servers) + Thre
 - `scripts/run_deep_audit.py`: Deep Audit full-text reviewer (built-in local directory and Dropbox REST API v2 adapters).
 - `scripts/lab_weekly_literature_digest_security_gates.py`: L1-L5 multi-agent security gate module (fail-closed Secret loading, Watchdog, canary, and proxy enforcement).
 - `docs/pipeline_guide.md`: This guide.
-- `docs/security_overview.md`: Public security architecture overview.
 
 ### `data/harvester` Branch (Maintained by Actions)
 - `candidates/latest.jsonl` (plus `.md`/`.csv`, `seen_keys.txt`): Latest candidate pool and historical dedup keys.
@@ -54,7 +52,7 @@ Go to **Settings -> Secrets and variables -> Actions -> Secrets**:
 | `OPENAI_API_KEY` | Either required | API key for OpenAI / OpenRouter / DeepSeek or other OpenAI-compatible endpoints. |
 | `NCBI_API_KEY` | Optional | Increases PubMed rate limits. |
 | `DROPBOX_REFRESH_TOKEN` | Deep Audit | Long-lived Dropbox OAuth2 refresh token (used with `DROPBOX_APP_KEY` and `DROPBOX_APP_SECRET`). |
-| `SEARCHER_SYSTEM_PROMPT` / `AUDITOR_SYSTEM_PROMPT` / `VENDOR_TRIAGE_PROMPTS` / `ISSUE_RESPONDER_PROMPTS` / `WATCHDOG_SYSTEM_PROMPT` / `LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN` / `LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET` | Required in live runs | Fail-closed role prompts and security defense secrets (see `INSTALL.md` for full setup). |
+| `SEARCHER_SYSTEM_PROMPT` / `AUDITOR_SYSTEM_PROMPT` / `VENDOR_TRIAGE_PROMPTS` / `WATCHDOG_SYSTEM_PROMPT` / `LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN` / `LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET` | Required in live runs | Fail-closed role prompts and security defense secrets (see `INSTALL.md` for full setup). |
 
 ### 3.3 Model & Runtime Settings (Repository Variables)
 Configure under **Settings -> Secrets and variables -> Actions -> Variables**:

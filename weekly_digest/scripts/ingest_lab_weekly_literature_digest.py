@@ -24,8 +24,8 @@ def ingest(root, batch, run_id):
     ])
     if rc:
         raise RuntimeError("Could not enqueue weekly batch")
-    shutil.copyfile(source, state / "ogl_input.jsonl")
-    (state / "ogl_run_id.txt").write_text(run_id + "\n", encoding="ascii")
+    shutil.copyfile(source, state / "lab_weekly_literature_digest_input.jsonl")
+    (state / "lab_weekly_literature_digest_run_id.txt").write_text(run_id + "\n", encoding="ascii")
 
 
 if __name__ == "__main__":

@@ -5,7 +5,7 @@ LabWeeklyLiteratureDigest Track B Unified Persistent Registry Database (Literatu
 Git-native 3-layer persistence for the `data/harvester` branch:
   1. registry/events.jsonl        - Append-only immutable audit log (source of truth)
   2. registry/items.json          - Deterministically materialized state table (clean Git diffs)
-  3. registry/ogl_registry.sqlite - Auto-rebuilt SQLite DB for SQL queries & backend sync
+  3. registry/lab_weekly_literature_digest_registry.sqlite - Auto-rebuilt SQLite DB for SQL queries & backend sync
   4. registry/STATUS.md           - Auto-generated human-readable status dashboard
 
 Zero external dependencies (Python 3.10+ standard library only).
@@ -102,7 +102,7 @@ class RegistryDB:
         self.dir = Path(registry_dir)
         self.events_path = self.dir / "events.jsonl"
         self.items_path = self.dir / "items.json"
-        self.sqlite_path = self.dir / "ogl_registry.sqlite"
+        self.sqlite_path = self.dir / "lab_weekly_literature_digest_registry.sqlite"
         self.status_md_path = self.dir / "STATUS.md"
 
     def ensure_initialized(self) -> None:
@@ -237,7 +237,7 @@ class RegistryDB:
         return items
 
     def _rebuild_sqlite(self, items: dict[str, dict[str, Any]], events: list[dict[str, Any]]) -> None:
-        tmp_path = self.dir / ".ogl_registry.sqlite.tmp"
+        tmp_path = self.dir / ".lab_weekly_literature_digest_registry.sqlite.tmp"
         if tmp_path.exists():
             tmp_path.unlink()
         conn = sqlite3.connect(tmp_path)
@@ -642,7 +642,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="cmd", required=True)
 
     sub.add_parser("init", help="Initialize an empty registry directory")
-    sub.add_parser("rebuild", help="Rebuild items.json, ogl_registry.sqlite, and STATUS.md from events.jsonl")
+    sub.add_parser("rebuild", help="Rebuild items.json, lab_weekly_literature_digest_registry.sqlite, and STATUS.md from events.jsonl")
 
     m = sub.add_parser("migrate-reviewed", help="Migrate legacy triage/reviewed_papers.json into registry")
     m.add_argument("--reviewed-json", required=True, help="Path to reviewed_papers.json")

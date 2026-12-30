@@ -39,7 +39,7 @@ class Integration(unittest.TestCase):
             args.extend(["--digest-export", str(self.batch)])
         if dry:
             args.append("--dry-run")
-        row = harvest.CandidatePaper("10.1234/ogl", "Example study", "Journal", "2026-01-01",
+        row = harvest.CandidatePaper("10.1234/lwd", "Example study", "Journal", "2026-01-01",
                                      "A sample abstract.", "https://example.org/article",
                                      sources=["crossref"], pmid="100")
         with patch.object(harvest, "fetch_crossref", return_value=[row]), patch.object(
@@ -55,7 +55,7 @@ class Integration(unittest.TestCase):
 
     def enqueue(self, n):
         self.run_script(self.weekly / "ingest_lab_weekly_literature_digest.py", "--batch", self.batch, "--root", self.data, "--run-id", n)
-        self.assertEqual((self.state / "ogl_run_id.txt").read_text().strip(), str(n))
+        self.assertEqual((self.state / "lab_weekly_literature_digest_run_id.txt").read_text().strip(), str(n))
         return json.loads((self.state / "pending_queue.json").read_text(encoding="utf8"))
 
     def test_legacy_and_preview(self):
@@ -71,7 +71,7 @@ class Integration(unittest.TestCase):
         self.assertFalse(list((self.data / "candidates").glob("*.jsonl")))
         self.assertEqual(len(self.enqueue(123)), 1)
         dest = self.root / "report"
-        self.run_script(self.weekly / "run_digest_pipeline.py", "--candidates", self.state / "ogl_input.jsonl",
+        self.run_script(self.weekly / "run_digest_pipeline.py", "--candidates", self.state / "lab_weekly_literature_digest_input.jsonl",
                         "--mock-agents", "--no-fetch-methods", "--output-dir", dest)
         self.assertTrue((dest / "digest.html").is_file())
         result = self.run_script(ROOT / "scripts/send_email.py", "--md", dest / "digest.md",
@@ -88,7 +88,7 @@ class Integration(unittest.TestCase):
         self.collect()
         self.assertEqual((self.batch / "input.jsonl").read_bytes(), b"")
         self.assertEqual(self.enqueue(2), queue)
-        self.assertEqual((self.state / "ogl_input.jsonl").read_bytes(), b"")
+        self.assertEqual((self.state / "lab_weekly_literature_digest_input.jsonl").read_bytes(), b"")
 
     def test_report_api(self):
         with patch.object(mail, "send_via_smtp", return_value=(0, {"status": "sent"})) as send:

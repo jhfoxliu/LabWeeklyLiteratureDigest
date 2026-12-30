@@ -83,12 +83,12 @@ permissions:
 
 concurrency:
   # Shares write lock with literature_harvester to prevent data/harvester push conflicts
-  group: ${{ (github.event_name == 'workflow_dispatch' || (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) == 'true') && 'lab-weekly-literature-digest-data-write' || github.run_id }}
+  group: ${{ (github.event_name == 'workflow_dispatch' || vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true') && 'lab-weekly-literature-digest-data-write' || github.run_id }}
   cancel-in-progress: false
 
 jobs:
   digest-compute:
-    if: ${{ github.event_name == 'workflow_dispatch' || ((vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) == 'true' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch) }}
+    if: ${{ github.event_name == 'workflow_dispatch' || (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch) }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -155,8 +155,8 @@ jobs:
           AUDITOR_SYSTEM_PROMPT: ${{ secrets.DIGEST_AUDITOR_SYSTEM_PROMPT || secrets.AUDITOR_SYSTEM_PROMPT }}
           DIGEST_STAGE_PROMPTS: ${{ secrets.DIGEST_STAGE_PROMPTS }}
           DIGEST_LAB_FOCUS: ${{ secrets.DIGEST_LAB_FOCUS }}
-          DEFENSIVE_DIRECTIVE_SECRET: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET || secrets.OGL_DEFENSIVE_DIRECTIVE_SECRET) || secrets.DEFENSIVE_DIRECTIVE_SECRET }}
-          CANARY_TOKEN: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN || secrets.OGL_CANARY_TOKEN) || secrets.CANARY_TOKEN }}
+          DEFENSIVE_DIRECTIVE_SECRET: ${{ secrets.LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET || secrets.DEFENSIVE_DIRECTIVE_SECRET }}
+          CANARY_TOKEN: ${{ secrets.LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN || secrets.CANARY_TOKEN }}
           WATCHDOG_ENABLED: ${{ vars.WATCHDOG_ENABLED || '0' }}
           WATCHDOG_REQUIRED: ${{ vars.WATCHDOG_REQUIRED || '0' }}
           WATCHDOG_PROVIDER: ${{ vars.WATCHDOG_PROVIDER || '' }}
@@ -196,7 +196,7 @@ jobs:
           # Guard: when auto-triggered by workflow_run, verify upstream harvester actually published (not dry_run)
           if [ "${{ github.event_name }}" = "workflow_run" ]; then
             UPSTREAM_ID="${{ github.event.workflow_run.id }}"
-            PUBLISHED_ID="$(cat repo-data/digests/ogl_run_id.txt 2>/dev/null | tr -d '[:space:]' || true)"
+            PUBLISHED_ID="$(cat repo-data/digests/lab_weekly_literature_digest_run_id.txt 2>/dev/null | tr -d '[:space:]' || true)"
             if [ "${PUBLISHED_ID}" != "${UPSTREAM_ID}" ]; then
               echo "SKIP: Upstream harvester run ${UPSTREAM_ID} did not publish a new batch (latest_run_id=${PUBLISHED_ID:-none})."
               echo "report_id=" >> "${GITHUB_OUTPUT}"
@@ -213,7 +213,7 @@ jobs:
             [ -f "repo-data/digests/${f}" ] && cp -f "repo-data/digests/${f}" "stage/digests/${f}"
           done
 
-          INPUT_FILE=repo-data/digests/ogl_input.jsonl
+          INPUT_FILE=repo-data/digests/lab_weekly_literature_digest_input.jsonl
           if [ ! -f "$INPUT_FILE" ]; then INPUT_FILE=repo-data/candidates/latest.jsonl; fi
           ARGS=(
             "repo-code/weekly_digest/scripts/run_digest_pipeline.py"
@@ -356,8 +356,8 @@ jobs:
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
           SMTP_HOST: ${{ vars.SMTP_HOST || '' }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASS: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EMAIL || vars.OGL_DIGEST_EMAIL) == 'true' && secrets.SMTP_PASS || '' }}
-          OPEN_ISSUE: ${{ (github.event_name != 'workflow_dispatch' && (vars.LAB_WEEKLY_LITERATURE_DIGEST_ISSUES || vars.OGL_DIGEST_ISSUES) == 'true') || inputs.open_issue == true }}
+          SMTP_PASS: ${{ vars.LAB_WEEKLY_LITERATURE_DIGEST_EMAIL == 'true' && secrets.SMTP_PASS || '' }}
+          OPEN_ISSUE: ${{ (github.event_name != 'workflow_dispatch' && vars.LAB_WEEKLY_LITERATURE_DIGEST_ISSUES == 'true') || inputs.open_issue == true }}
         shell: bash
         run: |
           set -euo pipefail
@@ -427,7 +427,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           DELIVERY_TARGETS: ${{ needs.digest-compute.outputs.delivery_targets }}
           RETRY_REPORT_ID: ${{ inputs.retry_report_id || '' }}
-          ENABLE_ISSUES: ${{ (github.event_name != 'workflow_dispatch' && (vars.LAB_WEEKLY_LITERATURE_DIGEST_ISSUES || vars.OGL_DIGEST_ISSUES) == 'true') || inputs.open_issue == true }}
+          ENABLE_ISSUES: ${{ (github.event_name != 'workflow_dispatch' && vars.LAB_WEEKLY_LITERATURE_DIGEST_ISSUES == 'true') || inputs.open_issue == true }}
           NOTIFY_GITHUB_USERS: ${{ vars.NOTIFY_GITHUB_USERS || '' }}
           # Email addresses are strictly read from Secrets (defaulting recipient to SMTP_USER if EMAIL_TO is unset)
           EMAIL_TO: ${{ secrets.EMAIL_TO }}
@@ -435,7 +435,7 @@ jobs:
           SMTP_HOST: ${{ vars.SMTP_HOST || '' }}
           SMTP_PORT: ${{ vars.SMTP_PORT || '587' }}
           SMTP_USER: ${{ secrets.SMTP_USER }}
-          SMTP_PASS: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EMAIL || vars.OGL_DIGEST_EMAIL) == 'true' && secrets.SMTP_PASS || '' }}
+          SMTP_PASS: ${{ vars.LAB_WEEKLY_LITERATURE_DIGEST_EMAIL == 'true' && secrets.SMTP_PASS || '' }}
           FORCE_RESEND_EMAIL: ${{ inputs.force_resend_email || false }}
         shell: bash
         run: |

@@ -44,7 +44,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Shared write lock across literature_harvester, literature_triage, vendor_watch, and issue_responder
+  # Shared write lock across literature_harvester, literature_triage, and vendor_watch
   group: lab-weekly-literature-digest-data-write
   cancel-in-progress: false
 
@@ -118,10 +118,10 @@ jobs:
         if: ${{ steps.harvest.outputs.new_count != '0' }}
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN || secrets.OGL_CANARY_TOKEN) }}
+          LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN: ${{ secrets.LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN }}
           VENDOR_TRIAGE_PROMPTS: ${{ secrets.VENDOR_TRIAGE_PROMPTS }}
           WATCHDOG_REQUIRED: ${{ vars.WATCHDOG_REQUIRED }}
-          LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET || secrets.OGL_DEFENSIVE_DIRECTIVE_SECRET) }}
+          LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET: ${{ secrets.LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET }}
           WATCHDOG_ENABLED: ${{ vars.WATCHDOG_ENABLED }}
           WATCHDOG_PROVIDER: ${{ vars.WATCHDOG_PROVIDER }}
           WATCHDOG_MODEL: ${{ vars.WATCHDOG_MODEL }}

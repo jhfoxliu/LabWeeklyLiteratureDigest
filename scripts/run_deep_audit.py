@@ -309,6 +309,7 @@ def run_validated_object(
     logger: logging.Logger,
 ) -> Dict[str, Any]:
     current_prompt = user_prompt
+    error_history: List[str] = []
     for attempt in range(1, max_retries + 2):
         logger.info("[%s] Calling %s (%s) attempt %d/%d...", stage_name, client.provider, client.model, attempt, max_retries + 1)
         raw = client.generate(system_prompt, current_prompt, logger)
@@ -327,9 +328,17 @@ def run_validated_object(
         logger.warning("[%s] Validation failed: %s", stage_name, "; ".join(errors[:4]))
         if attempt > max_retries:
             raise RuntimeError(f"{stage_name} failed validation: {errors}")
+        error_history.append(f"Attempt {attempt}: " + "; ".join(errors[:6]))
+        hist_block = (
+            "\n\nEARLIER ATTEMPT ERRORS (DO NOT RE-INTRODUCE):\n"
+            + "\n".join(f"- {h}" for h in error_history[:-1])
+            if len(error_history) > 1
+            else ""
+        )
         current_prompt = (
             f"{user_prompt}\n\nPREVIOUS OUTPUT FAILED VALIDATION:\n"
             + "\n".join(f"- {e}" for e in errors)
+            + hist_block
             + f"\nReturn ONLY the corrected valid JSON object.\nPrevious:\n{raw[:4000]}"
         )
     raise RuntimeError(f"{stage_name} exhausted retries")

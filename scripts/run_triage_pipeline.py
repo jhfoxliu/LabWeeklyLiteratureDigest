@@ -100,14 +100,6 @@ def save_reviewed_db(path: Optional[Path], db: Dict[str, Dict[str, Any]]) -> Non
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(db, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
-def load_capabilities_doc(path: Optional[Path], max_chars: int = 12000) -> str:
-    if not path or not path.exists():
-        return ""
-    content = path.read_text(encoding="utf-8").strip()
-    if len(content) > max_chars:
-        content = content[:max_chars] + "\n...[TRUNCATED]..."
-    return content
-
 
 def sha256_file(path: Path) -> str:
     h = hashlib.sha256()
@@ -143,6 +135,32 @@ def load_candidates_compact(jsonl_path: Path, max_candidates: int = 30) -> List[
         if len(records) >= max_candidates:
             break
     return records
+
+
+def extract_pitch_abstracts(
+    pitches: List[Dict[str, Any]],
+    candidates: List[Dict[str, Any]],
+) -> Dict[str, str]:
+    """Map selected pitchId -> original sanitized candidate abstract for Step 3 rebuttal grounding."""
+    by_key: Dict[str, str] = {}
+    for c in candidates:
+        abs_txt = (c.get("abstract") or "").strip()
+        if not abs_txt:
+            continue
+        by_key[paper_key(c.get("doi"), c.get("title"))] = abs_txt
+        if c.get("title"):
+            by_key[paper_key(None, c.get("title"))] = abs_txt
+
+    out: Dict[str, str] = {}
+    for p in pitches:
+        pid = p.get("pitchId")
+        if not pid:
+            continue
+        ref = p.get("sourceApiRef") or {}
+        abs_txt = by_key.get(paper_key(ref.get("doi"), p.get("title"))) or by_key.get(paper_key(None, p.get("title")))
+        if abs_txt:
+            out[pid] = abs_txt
+    return out
 
 
 def extract_json_payload(raw_text: str) -> Any:
@@ -346,6 +364,7 @@ def run_validated_stage(
     use_google_search: bool = False,
 ) -> Any:
     current_prompt = user_prompt
+    error_history: List[str] = []
     for attempt in range(1, max_retries + 2):
         logger.info(
             "[%s] Calling %s (%s, google_search=%s) attempt %d/%d...",
@@ -368,10 +387,18 @@ def run_validated_stage(
         if attempt > max_retries:
             raise RuntimeError(f"Stage '{stage_name}' failed validation after {max_retries + 1} attempts: {errors}")
 
+        error_history.append(f"Attempt {attempt}: " + "; ".join(errors[:8]))
         err_block = "\n".join(f"- {e}" for e in errors)
+        hist_block = (
+            "\n\nEARLIER ATTEMPT ERRORS (DO NOT RE-INTRODUCE):\n"
+            + "\n".join(f"- {h}" for h in error_history[:-1])
+            if len(error_history) > 1
+            else ""
+        )
         current_prompt = (
             f"{user_prompt}\n\n"
-            f"PREVIOUS OUTPUT FAILED DETERMINISTIC VALIDATION:\n{err_block}\n\n"
+            f"PREVIOUS OUTPUT FAILED DETERMINISTIC VALIDATION:\n{err_block}"
+            f"{hist_block}\n\n"
             f"Previous invalid output (fix ALL errors above and return ONLY the corrected valid JSON array):\n{raw[:6000]}"
         )
     raise RuntimeError(f"Stage '{stage_name}' exhausted retries.")
@@ -514,15 +541,7 @@ SEARCHER_SYSTEM = ""
 AUDITOR_SYSTEM = ""
 
 
-def build_step1_prompt(candidates: List[Dict[str, Any]], max_pitches: int = 20, capabilities_md: str = "") -> str:
-    cap_block = (
-        f"\nLabWeeklyLiteratureDigest EXISTING CAPABILITIES INVENTORY (MUST COMPARE EVERY CANDIDATE AGAINST THIS BEFORE PITCHING — "
-        f"NEVER assume a feature already exists in LabWeeklyLiteratureDigest unless explicitly listed in Sections 1-3 below; "
-        f"items in Section 4 are UNIMPLEMENTED gaps and MUST be `new_plugin` or `needs_kernel_rfc`, NOT `existing_feature_update`):\n"
-        f"{capabilities_md}\n\n"
-        if capabilities_md
-        else ""
-    )
+def build_step1_prompt(candidates: List[Dict[str, Any]], max_pitches: int = 20) -> str:
     return (
         f"Task: Select up to {max_pitches} highest-value candidates from the candidate pool below and produce `01_pitches.json`.\n\n"
         "LabWeeklyLiteratureDigest MOLECULAR-TECHNIQUE HARD SCOPE GATE (STRICT PLATFORM FIT):\n"
@@ -559,24 +578,17 @@ def build_step1_prompt(candidates: List[Dict[str, Any]], max_pitches: int = 20, 
         "  1) Does it fill an unimplemented core LabWeeklyLiteratureDigest capability gap, or offer concrete high-upside future potential? (Do not pitch mere academic curiosity.)\n"
         "  2) Should this be a version update to an EXISTING LabWeeklyLiteratureDigest feature (`\"existing_feature_update\"`—e.g., adding a new engineered enzyme/variant, "
         "base-editor window, motif/overhang preset, or probe parameter to an existing designer) rather than a bloated standalone plugin (`\"new_plugin\"`)?\n"
-        "  Record your decision in `integrationMode` (`\"new_plugin\"` | `\"existing_feature_update\"`) and explain both points concisely in `oglJustification`.\n\n"
+        "  Record your decision in `integrationMode` (`\"new_plugin\"` | `\"existing_feature_update\"`) and explain both points concisely in `digestJustification`.\n\n"
         "HARD WORD LIMIT: Each pitch `summary` MUST be <= 300 English words.\n"
         "Schema per item:\n"
         '{"pitchId":"pitch_01","title":"...","sourceApiRef":{"api":"...","journal":"...","doi":"...","url":"..."},'
-        '"integrationMode":"existing_feature_update","oglJustification":"Why LabWeeklyLiteratureDigest needs this (core gap vs. potential) and why update vs. new plugin.",'
+        '"integrationMode":"existing_feature_update","digestJustification":"Why LabWeeklyLiteratureDigest needs this (core gap vs. potential) and why update vs. new plugin.",'
         '"biochemRules":["rule 1","rule 2"],"needsKernelRfc":false,"demandSignal":"...","summary":"<= 300 words"}\n\n'
-        f"{cap_block}"
         f"Candidate Pool JSON:\n{json.dumps(candidates, ensure_ascii=False)}"
     )
 
 
-def build_step2_prompt(pitches: List[Dict[str, Any]], capabilities_md: str = "") -> str:
-    cap_block = (
-        f"\nLabWeeklyLiteratureDigest EXISTING CAPABILITIES INVENTORY (VERIFY OVERLAP & INTEGRATION MODE AGAINST THIS):\n"
-        f"{capabilities_md}\n\n"
-        if capabilities_md
-        else ""
-    )
+def build_step2_prompt(pitches: List[Dict[str, Any]]) -> str:
     return (
         "Task: Critically evaluate EVERY pitch in `01_pitches.json` and produce `02_critiques.json`.\n\n"
         "LabWeeklyLiteratureDigest HARD SCOPE AUTO-REJECT: LabWeeklyLiteratureDigest strictly serves nucleic-acid molecular techniques—sequence/construct engineering, "
@@ -590,14 +602,13 @@ def build_step2_prompt(pitches: List[Dict[str, Any]], capabilities_md: str = "")
         "venues than to gold-standard peer-reviewed venues, without ever letting journal prestige excuse a SCOPE VIOLATION.\n\n"
         "Scoring Scale (`preliminaryScore`, integer 1..5, 5 = best; revisable after rebuttal):\n"
         "5=Exceptional LabWeeklyLiteratureDigest fit, 4=Strong LabWeeklyLiteratureDigest fit, 3=Borderline, 2=Weak, 1=Poor/Scope Violation.\n"
-        "LabWeeklyLiteratureDigest PRODUCT-FIT AUDIT: Challenge `oglJustification` and `integrationMode`—verify whether LabWeeklyLiteratureDigest genuinely needs this "
+        "LabWeeklyLiteratureDigest PRODUCT-FIT AUDIT: Challenge `digestJustification` and `integrationMode`—verify whether LabWeeklyLiteratureDigest genuinely needs this "
         "(unimplemented core gap or clear upside potential) and flag if the Searcher over-proposes `new_plugin` when a simple "
         "`existing_feature_update` (e.g., adding a new enzyme/variant/motif table entry) suffices.\n"
         "For each pitch, raise 1 to 3 sharp blocking technical/product-fit questions (`Q1..Q3`).\n"
         "HARD WORD LIMIT: For each pitch, `comment` + all `questions[].question` combined MUST be <= 150 English words.\n"
         "Schema per item:\n"
         '{"pitchId":"pitch_01","preliminaryScore":3,"questions":[{"id":"Q1","question":"..."}],"comment":"..."}\n\n'
-        f"{cap_block}"
         f"01_pitches.json:\n{json.dumps(pitches, ensure_ascii=False)}"
     )
 
@@ -606,7 +617,14 @@ def build_step3_prompt(
     pitches: List[Dict[str, Any]],
     critiques: List[Dict[str, Any]],
     methods_excerpts: Dict[str, str],
+    pitch_abstracts: Optional[Dict[str, str]] = None,
 ) -> str:
+    abstracts_block = (
+        f"\n\nOriginal Candidate Abstracts (by pitchId, sanitized; use facts stated here if omitted from pitch summary):\n"
+        f"{json.dumps(pitch_abstracts, ensure_ascii=False)}"
+        if pitch_abstracts
+        else ""
+    )
     methods_block = (
         f"\n\nOA Full-Text Methods Excerpts (by pitchId, use only facts stated here):\n{json.dumps(methods_excerpts, ensure_ascii=False)}"
         if methods_excerpts
@@ -633,6 +651,7 @@ def build_step3_prompt(
         '{"pitchId":"pitch_01","answers":[{"id":"Q1","response":"...","evidenceUrl":"https://doi.org/..."}],"summary":"..."}\n\n'
         f"01_pitches.json:\n{json.dumps(pitches, ensure_ascii=False)}\n\n"
         f"02_critiques.json:\n{json.dumps(critiques, ensure_ascii=False)}"
+        f"{abstracts_block}"
         f"{methods_block}"
     )
 
@@ -642,18 +661,20 @@ def build_step4_prompt(
     critiques: List[Dict[str, Any]],
     rebuttals: List[Dict[str, Any]],
     max_shortlist: int,
-    capabilities_md: str = "",
+    methods_excerpts: Optional[Dict[str, str]] = None,
+    proxy_cards_block: str = "",
 ) -> str:
-    cap_block = (
-        f"\nLabWeeklyLiteratureDigest EXISTING CAPABILITIES INVENTORY (USE TO DECIDE new_plugin vs. existing_feature_update vs. needs_kernel_rfc):\n"
-        f"{capabilities_md}\n\n"
-        if capabilities_md
+    methods_block = (
+        f"\n\nOA Full-Text Methods Excerpts (by pitchId, sanitized — cross-check Searcher claims against this):\n"
+        f"{json.dumps(methods_excerpts, ensure_ascii=False)}"
+        if methods_excerpts
         else ""
     )
     return (
         "Task: Issue your final Study Section verdict (`04_verdict.json`) for EVERY pitch.\n\n"
         "Rules:\n"
         "- Revise `preliminaryScore` into `finalScore` (integer 1..5, 5 = best) based on rebuttal evidence. "
+        "Cross-check Searcher rebuttal claims against the sanitized Methods excerpts and evidence cards below when present. "
         "Any pitch failing the LabWeeklyLiteratureDigest Molecular-Technique Hard Scope Gate (e.g., protein folding/conformational changes, "
         "structural biology, pure mechanism, or pure bioinformatics without actionable sequence/modification/oligo/enzyme/topology "
         "design rules) MUST remain `finalScore: 1` and `\"rejected\"`.\n"
@@ -680,8 +701,9 @@ def build_step4_prompt(
         '"decision":"shortlisted","rationale":"..."}\n\n'
         f"01_pitches.json:\n{json.dumps(pitches, ensure_ascii=False)}\n\n"
         f"02_critiques.json:\n{json.dumps(critiques, ensure_ascii=False)}\n\n"
-        f"{cap_block}"
         f"03_rebuttals.json:\n{json.dumps(rebuttals, ensure_ascii=False)}"
+        f"{methods_block}"
+        f"{proxy_cards_block}"
     )
 
 
@@ -694,7 +716,7 @@ def build_mock_triage_data() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]
             "title": "[MOCK] High-Fidelity Cas9 Trans-Nuclease SNV Detection Assay",
             "sourceApiRef": {"api": "crossref", "journal": "Nature Methods", "doi": "10.1000/mock.smith.01", "url": "https://doi.org/10.1000/mock.smith.01"},
             "integrationMode": "existing_feature_update",
-            "oglJustification": "Extends LabWeeklyLiteratureDigest existing CRISPR/Cas guide designer with a Cas9 R691A trans-cleavage mismatch checkpoint—ships cleanly as a variant preset update rather than a standalone plugin.",
+            "digestJustification": "Extends LabWeeklyLiteratureDigest existing CRISPR/Cas guide designer with a Cas9 R691A trans-cleavage mismatch checkpoint—ships cleanly as a variant preset update rather than a standalone plugin.",
             "biochemRules": ["Mismatch at -14 upstream of NGG PAM suppresses trans-cleavage", "18 nt truncated crRNA + Cas9 R691A"],
             "needsKernelRfc": False,
             "demandSignal": "Mock wet-lab diagnostic assay for pipeline smoke test",
@@ -705,7 +727,7 @@ def build_mock_triage_data() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]
             "title": "[MOCK] Custom Non-Commercial Sugar-Modified Oligo Synthesis",
             "sourceApiRef": {"api": "pubmed", "journal": "bioRxiv", "doi": "10.1000/mock.oligo.02", "url": "https://doi.org/10.1000/mock.oligo.02"},
             "integrationMode": "new_plugin",
-            "oglJustification": "Proposes custom non-commercial sugar-modified oligo synthesis rules; high potential only if commercial phosphoramidites become available.",
+            "digestJustification": "Proposes custom non-commercial sugar-modified oligo synthesis rules; high potential only if commercial phosphoramidites become available.",
             "biochemRules": ["3'-terminal modification improves exonuclease resistance"],
             "needsKernelRfc": False,
             "demandSignal": "Mock rejected candidate for filter/UI verification",
@@ -764,11 +786,6 @@ def build_mock_triage_data() -> Tuple[List[Dict[str, Any]], List[Dict[str, Any]]
 def main(argv: Optional[List[str]] = None) -> int:
     parser = argparse.ArgumentParser(description="LabWeeklyLiteratureDigest Adversarial Triage Automated Adversarial Triage Orchestrator")
     parser.add_argument("--candidates", required=True, help="Path to candidates/latest.jsonl")
-    parser.add_argument(
-        "--capabilities-file",
-        default=str(SCRIPT_DIR.parent / "docs" / "lab_weekly_literature_digest_capabilities.md"),
-        help="Path to LabWeeklyLiteratureDigest existing capabilities inventory Markdown (default: <repo>/docs/lab_weekly_literature_digest_capabilities.md; skipped if absent)",
-    )
     parser.add_argument("--output-dir", required=True, help="Directory to write 01..04 JSONs and digest.md")
     parser.add_argument("--state-file", help="Optional path to last_triaged_sha256.txt for idempotency")
     parser.add_argument("--reviewed-db", help="Path to unified reviewed_papers.json tracking per-paper review state")
@@ -831,17 +848,10 @@ def main(argv: Optional[List[str]] = None) -> int:
     out_dir = Path(args.output_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    cap_path = Path(args.capabilities_file) if args.capabilities_file else None
-    capabilities_md = load_capabilities_doc(cap_path)
-    if capabilities_md:
-        logger.info("Loaded LabWeeklyLiteratureDigest capabilities inventory (%d chars) from %s", len(capabilities_md), cap_path)
-    else:
-        logger.info("No capabilities inventory found at %s (running without baseline comparison).", cap_path)
-
     if args.mock_agents:
         logger.info("[mock-agents] Skipping LLM API calls (0 tokens); validating mock 01..04 JSONs...")
         pitches, critiques, rebuttals, verdicts = build_mock_triage_data()
-        canary_token = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or os.environ.get("OGL_CANARY_TOKEN", "")).strip()
+        canary_token = os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN", "").strip()
         mock_allowed_urls = [
             ((p.get("sourceApiRef") or {}).get("url") or "") for p in pitches if isinstance(p, dict)
         ]
@@ -860,7 +870,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     else:
         searcher = build_client("searcher", args.searcher_provider, args.searcher_model, args.searcher_thinking)
         auditor = build_client("auditor", args.auditor_provider, args.auditor_model, args.auditor_thinking)
-        canary_token = (os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN") or os.environ.get("OGL_CANARY_TOKEN", "")).strip()
+        canary_token = os.getenv("LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN", "").strip()
         searcher_base_sys = sg.load_secret_or_file("SEARCHER_SYSTEM_PROMPT", required=True)
         auditor_base_sys = sg.load_secret_or_file("AUDITOR_SYSTEM_PROMPT", required=True)
 
@@ -890,7 +900,7 @@ def main(argv: Optional[List[str]] = None) -> int:
 
         # Step 1: Searcher Pitch (L5 defensive prompt + L2 random envelope + L4 hardened validator)
         step1_wrapped, step1_tag = sg.wrap_untrusted_text(
-            build_step1_prompt(candidates, max_pitches=args.max_pitches, capabilities_md=capabilities_md)
+            build_step1_prompt(candidates, max_pitches=args.max_pitches)
         )
         pitches = run_validated_stage(
             "pitch",
@@ -910,7 +920,7 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
 
         # Step 2: Independent Auditor Critique (isolated fresh request)
-        step2_wrapped, step2_tag = sg.wrap_untrusted_text(build_step2_prompt(pitches, capabilities_md=capabilities_md))
+        step2_wrapped, step2_tag = sg.wrap_untrusted_text(build_step2_prompt(pitches))
         critiques = run_validated_stage(
             "critique",
             auditor,
@@ -959,9 +969,18 @@ def main(argv: Optional[List[str]] = None) -> int:
                     + json.dumps(all_cards, ensure_ascii=False, indent=2)
                 )
 
+        # Recover sanitized original abstracts for selected pitches so Searcher does not lose details from Step 1
+        pitch_abstracts = extract_pitch_abstracts(pitches, candidates)
+
         # Step 3: Searcher 1-Round Rebuttal
         step3_wrapped, step3_tag = sg.wrap_untrusted_text(
-            build_step3_prompt(pitches, critiques, methods_excerpts) + proxy_cards_block
+            build_step3_prompt(
+                pitches,
+                critiques,
+                methods_excerpts,
+                pitch_abstracts=pitch_abstracts,
+            )
+            + proxy_cards_block
         )
         rebuttals = run_validated_stage(
             "rebuttal",
@@ -980,9 +999,16 @@ def main(argv: Optional[List[str]] = None) -> int:
         )
         (out_dir / "03_rebuttals.json").write_text(json.dumps(rebuttals, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
-        # Step 4: Auditor Final Verdict
+        # Step 4: Auditor Final Verdict (includes sanitized Methods excerpts & proxy evidence cards for cross-checking)
         step4_wrapped, step4_tag = sg.wrap_untrusted_text(
-            build_step4_prompt(pitches, critiques, rebuttals, args.max_shortlist, capabilities_md=capabilities_md)
+            build_step4_prompt(
+                pitches,
+                critiques,
+                rebuttals,
+                args.max_shortlist,
+                methods_excerpts=methods_excerpts,
+                proxy_cards_block=proxy_cards_block,
+            )
         )
         verdicts = run_validated_stage(
             "verdict",

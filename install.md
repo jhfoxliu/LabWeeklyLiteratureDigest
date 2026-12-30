@@ -36,7 +36,6 @@ This guide covers setting up a clean deployment of `LabWeeklyLiteratureDigest` o
 
    * **Security Controls Active by Default**:
      * **Two-job privilege separation**: Untrusted ingestion and LLM inference run in read-only jobs; only validated structured artifacts cross into scoped publish jobs.
-     * **Live collaborator permission check (fail-closed)**: `issue_responder.yml` verifies live GitHub repository permissions (`admin` / `maintain` / `write`) via API before allowing any registry mutation.
      * **Natural-language confirmation boundary**: Natural-language comments never mutate `registry/` directly—the bot replies with an explicit slash command (e.g. `/approve ...`) for maintainer confirmation.
 
 ## 3. Configure GitHub Repository Secrets
@@ -54,7 +53,6 @@ Navigate to **Settings → Secrets and variables → Actions → Secrets** and a
 | `SEARCHER_SYSTEM_PROMPT` | Yes | Private system prompt for Literature Searcher (`run_triage_pipeline.py`) | 
 | `AUDITOR_SYSTEM_PROMPT` | Yes | Private system prompt for Literature Auditor (`run_triage_pipeline.py`) | 
 | `VENDOR_TRIAGE_PROMPTS` | Yes | Private multi-step prompt specification for `run_vendor_triage.py` | 
-| `ISSUE_RESPONDER_PROMPTS` | Yes (for NL/spec) | Private prompt specification for natural-language & `/spec` handling in `issue_responder.py` | 
 
 ## 4. Configure GitHub Repository Variables
 
@@ -137,11 +135,6 @@ Open the **Actions** tab and trigger the workflows manually (**Run workflow**) i
 
    * `max_candidates`: `10`, `max_pitches`: `3`, `max_shortlist`: `3`
 
-### Step 4 — Verify Issue Responder (`LabWeeklyLiteratureDigest Issue Responder`)
-
-* Trigger **`LabWeeklyLiteratureDigest Issue Responder`** via `workflow_dispatch` with `comment_body: "/status"`, `dry_run: true`, `mock_agents: true`.
-
-Once all four checks pass, scheduled runs will execute automatically (Monday UTC 02:00 for Literature Harvester → Triage; Tuesday UTC 02:00 for Vendor Tool Watch).
 
 ## 7. Common Troubleshooting
 

@@ -33,7 +33,7 @@ def deliver(root, tag):
     md = (report / "digest.md").read_text(encoding="utf-8")
     html = report / "digest.html"
     body = html.read_text(encoding="utf-8") if html.is_file() else None
-    key = "ogl_" + hashlib.sha256(md.encode()).hexdigest()[:24]
+    key = "lwd_" + hashlib.sha256(md.encode()).hexdigest()[:24]
     folder = root / "triage_mail" / key
     folder.mkdir(parents=True, exist_ok=True)
     status = folder / "delivery_status.json"

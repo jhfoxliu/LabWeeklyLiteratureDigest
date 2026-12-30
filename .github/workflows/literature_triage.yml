@@ -72,7 +72,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Shares write lock with harvester, vendor-watch, and issue-responder to queue runs and prevent data/harvester push conflicts
+  # Shares write lock with harvester and vendor-watch to queue runs and prevent data/harvester push conflicts
   group: lab-weekly-literature-digest-data-write
   cancel-in-progress: false
 
@@ -119,11 +119,11 @@ jobs:
         id: triage
         env:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
-          LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN || secrets.OGL_CANARY_TOKEN) }}
+          LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN: ${{ secrets.LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN }}
           SEARCHER_SYSTEM_PROMPT: ${{ secrets.SEARCHER_SYSTEM_PROMPT }}
           AUDITOR_SYSTEM_PROMPT: ${{ secrets.AUDITOR_SYSTEM_PROMPT }}
           WATCHDOG_REQUIRED: ${{ vars.WATCHDOG_REQUIRED }}
-          LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET || secrets.OGL_DEFENSIVE_DIRECTIVE_SECRET) }}
+          LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET: ${{ secrets.LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET }}
           WATCHDOG_ENABLED: ${{ vars.WATCHDOG_ENABLED }}
           WATCHDOG_PROVIDER: ${{ vars.WATCHDOG_PROVIDER }}
           WATCHDOG_MODEL: ${{ vars.WATCHDOG_MODEL }}
@@ -358,7 +358,7 @@ jobs:
           git push origin data/harvester
 
       - name: Email the published LabWeeklyLiteratureDigest digest without a second review
-        if: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EMAIL || vars.OGL_DIGEST_EMAIL) == 'true' && (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) != 'true' && inputs.mock_agents != true && needs.triage-compute.outputs.produced == 'true' && github.ref_name == github.event.repository.default_branch }}
+        if: ${{ vars.LAB_WEEKLY_LITERATURE_DIGEST_EMAIL == 'true' && vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW != 'true' && inputs.mock_agents != true && needs.triage-compute.outputs.produced == 'true' && github.ref_name == github.event.repository.default_branch }}
         env:
           RUN_TAG: ${{ needs.triage-compute.outputs.run_tag }}
           EMAIL_TO: ${{ secrets.EMAIL_TO }}

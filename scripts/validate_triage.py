@@ -77,7 +77,7 @@ def validate_pitches(data: Any) -> List[str]:
         else:
             seen_ids.add(pid)
 
-        for req in ("title", "demandSignal", "oglJustification", "summary"):
+        for req in ("title", "demandSignal", "digestJustification", "summary"):
             if not item.get(req) or not isinstance(item.get(req), str):
                 errors.append(f"{pfx}: missing non-empty string '{req}'.")
 
@@ -348,8 +348,8 @@ def render_digest(triage_dir: Path) -> str:
             f"Demand `{rub.get('userDemand')}`, Safety `{rub.get('maintenanceSafety')}`)"
         )
         lines.append(f"- **Source**: {ref_link}")
-        if p.get("oglJustification"):
-            lines.append(f"- **Why LabWeeklyLiteratureDigest ({p.get('integrationMode', 'N/A')})**: {p.get('oglJustification')}")
+        if p.get("digestJustification"):
+            lines.append(f"- **Why LabWeeklyLiteratureDigest ({p.get('integrationMode', 'N/A')})**: {p.get('digestJustification')}")
         lines.append(f"- **Pitch**: {p.get('summary', '')}")
         if c.get("questions"):
             q_str = " ; ".join(f"{q['id']}: {q['question']}" for q in c["questions"])
@@ -464,8 +464,8 @@ def render_digest_html(triage_dir: Path) -> str:
             int_html = f'<span class="int-pill {icls}">{ilbl}</span>'
         else:
             int_html = ""
-        why_ogl = p.get("oglJustification") or ""
-        why_ogl_html = f'<div class="why-box"><strong>Why LabWeeklyLiteratureDigest ({_esc((p.get("integrationMode") or "").replace("_", " "))}):</strong> {_esc(why_ogl)}</div>' if why_ogl else ""
+        why_digest = p.get("digestJustification") or ""
+        why_digest_html = f'<div class="why-box"><strong>Why LabWeeklyLiteratureDigest ({_esc((p.get("integrationMode") or "").replace("_", " "))}):</strong> {_esc(why_digest)}</div>' if why_digest else ""
         journal_name = src.get("journal") or ""
         journal_html = f'<span class="journal-chip">{_esc(journal_name)}</span> &middot; ' if journal_name else ""
         doi_html = f'<a class="doi-link" href="{_esc(ref_link)}" target="_blank" rel="noopener">{_esc(doi_label)} &nearr;</a>' if ref_link else f'<span class="doi-link">{_esc(doi_label)}</span>'
@@ -495,7 +495,7 @@ def render_digest_html(triage_dir: Path) -> str:
 
           <details class="sec-details"{open_attr}>
             <summary>Pitch Summary &amp; LabWeeklyLiteratureDigest Product Fit</summary>
-            {why_ogl_html}
+            {why_digest_html}
             <p class="sec-body">{_esc(p.get("summary", ""))}</p>
           </details>
 

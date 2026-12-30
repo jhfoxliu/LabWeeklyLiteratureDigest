@@ -1,0 +1,719 @@
+#!/usr/bin/env python3
+"""
+LabWeeklyLiteratureDigest — Triage Schema & English Word-Cap Validator + Digest Renderer (0 LLM Token)
+
+Purpose:
+1. Deterministic hard-gate validation between Searcher and Auditor stages (blocks word-limit or schema violations with 0 tokens):
+   - pitch    (01_pitches.json)   : summary <= 300 English words
+   - critique (02_critiques.json) : preliminaryScore (1..5), comment + questions <= 150 English words, 1..3 questions (Q1..Q3)
+   - rebuttal (03_rebuttals.json) : summary + answers <= 200 English words, 1-to-1 answers for Q1..Q3
+   - verdict  (04_verdict.json)   : finalScore (1..5, revised post-rebuttal), 4-dim rubric (1..5), rationale <= 100 English words, shortlisted <= max_shortlist
+2. Optional --render-digest: deterministically renders validated 01..04 JSON into a human-readable Markdown digest (including score deltas, 0 LLM tokens).
+
+Examples:
+  python3 validate_triage.py --stage pitch --file triage/01_pitches.json
+  python3 validate_triage.py --stage critique --file triage/02_critiques.json
+  python3 validate_triage.py --stage rebuttal --file triage/03_rebuttals.json --critique-file triage/02_critiques.json
+  python3 validate_triage.py --stage verdict --file triage/04_verdict.json --critique-file triage/02_critiques.json --max-shortlist 3
+  python3 validate_triage.py --render-digest --triage-dir triage/2026-W52 --output triage/2026-W52/digest.md
+"""
+
+from __future__ import annotations
+
+import argparse
+import datetime as dt
+import html
+import json
+import re
+import sys
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Sequence
+
+WORD_RE = re.compile(r"[A-Za-z0-9]+(?:[-'/][A-Za-z0-9]+)*")
+
+WORD_LIMITS = {
+    "pitch": 300,
+    "critique": 150,
+    "rebuttal": 200,
+    "verdict": 100,
+}
+
+VALID_DECISIONS = {"shortlisted", "needs_kernel_rfc", "deferred", "rejected"}
+VALID_INTEGRATION_MODES = {"new_plugin", "existing_feature_update"}
+VALID_VERDICT_INTEGRATIONS = {"new_plugin", "existing_feature_update", "none"}
+RUBRIC_KEYS = ("biochemClarity", "kernelReadiness", "userDemand", "maintenanceSafety")
+
+
+def count_english_words(text: str) -> int:
+    if not text or not isinstance(text, str):
+        return 0
+    return len(WORD_RE.findall(text))
+
+
+def is_valid_score_1_to_5(val: Any) -> bool:
+    return isinstance(val, int) and not isinstance(val, bool) and (1 <= val <= 5)
+
+
+def load_json(path: Path) -> Any:
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def validate_pitches(data: Any) -> List[str]:
+    errors: List[str] = []
+    if not isinstance(data, list) or not data:
+        return ["01_pitches.json must be a non-empty JSON array of PitchPacket objects."]
+
+    seen_ids = set()
+    for i, item in enumerate(data):
+        pfx = f"pitches[{i}]"
+        if not isinstance(item, dict):
+            errors.append(f"{pfx}: must be an object.")
+            continue
+        pid = item.get("pitchId")
+        if not pid or not isinstance(pid, str):
+            errors.append(f"{pfx}: missing string 'pitchId'.")
+        elif pid in seen_ids:
+            errors.append(f"{pfx}: duplicate pitchId '{pid}'.")
+        else:
+            seen_ids.add(pid)
+
+        for req in ("title", "demandSignal", "oglJustification", "summary"):
+            if not item.get(req) or not isinstance(item.get(req), str):
+                errors.append(f"{pfx}: missing non-empty string '{req}'.")
+
+        imode = item.get("integrationMode")
+        if imode not in VALID_INTEGRATION_MODES:
+            errors.append(
+                f"{pfx} ({pid}): 'integrationMode' must be one of {sorted(VALID_INTEGRATION_MODES)} (got {imode!r})."
+            )
+
+        src = item.get("sourceApiRef")
+        if not isinstance(src, dict) or not (src.get("doi") or src.get("url")):
+            errors.append(f"{pfx}: 'sourceApiRef' must be an object with 'doi' or 'url'.")
+
+        rules = item.get("biochemRules")
+        if not isinstance(rules, list) or not rules:
+            errors.append(f"{pfx}: 'biochemRules' must be a non-empty list of strings.")
+
+        wc = count_english_words(item.get("summary", ""))
+        if wc > WORD_LIMITS["pitch"]:
+            errors.append(f"{pfx} ({pid}): summary is {wc} words (limit: <= {WORD_LIMITS['pitch']} words).")
+    return errors
+
+
+def validate_critiques(data: Any) -> List[str]:
+    errors: List[str] = []
+    if not isinstance(data, list) or not data:
+        return ["02_critiques.json must be a non-empty JSON array of PitchCritique objects."]
+
+    seen_pids = set()
+    for i, item in enumerate(data):
+        pfx = f"critiques[{i}]"
+        if not isinstance(item, dict):
+            errors.append(f"{pfx}: must be an object.")
+            continue
+        pid = item.get("pitchId")
+        if not pid or not isinstance(pid, str):
+            errors.append(f"{pfx}: missing string 'pitchId'.")
+        elif pid in seen_pids:
+            errors.append(f"{pfx}: duplicate pitchId '{pid}'.")
+        else:
+            seen_pids.add(pid)
+
+        pscore = item.get("preliminaryScore")
+        if not is_valid_score_1_to_5(pscore):
+            errors.append(
+                f"{pfx} ({pid}): 'preliminaryScore' must be an integer 1..5 (got {pscore!r})."
+            )
+
+        qs = item.get("questions")
+        if not isinstance(qs, list) or not (1 <= len(qs) <= 3):
+            errors.append(f"{pfx} ({pid}): 'questions' must contain 1 to 3 blocking questions.")
+        else:
+            q_ids = []
+            for j, q in enumerate(qs):
+                if not isinstance(q, dict) or not q.get("id") or not q.get("question"):
+                    errors.append(f"{pfx}.questions[{j}]: must have 'id' and 'question'.")
+                else:
+                    q_ids.append(q["id"])
+            if len(set(q_ids)) != len(q_ids):
+                errors.append(f"{pfx} ({pid}): duplicate question IDs {q_ids}.")
+
+        comment = item.get("comment", "")
+        total_text = comment + " " + " ".join(
+            q.get("question", "") for q in (qs if isinstance(qs, list) else []) if isinstance(q, dict)
+        )
+        wc = count_english_words(total_text)
+        if wc > WORD_LIMITS["critique"]:
+            errors.append(
+                f"{pfx} ({pid}): critique (comment + questions) is {wc} words (limit: <= {WORD_LIMITS['critique']} words)."
+            )
+    return errors
+
+
+def validate_rebuttals(data: Any, critiques: Optional[Any] = None) -> List[str]:
+    errors: List[str] = []
+    if not isinstance(data, list) or not data:
+        return ["03_rebuttals.json must be a non-empty JSON array of PitchRebuttal objects."]
+
+    critique_qmap: Dict[str, set] = {}
+    if isinstance(critiques, list):
+        for c in critiques:
+            if isinstance(c, dict) and c.get("pitchId") and isinstance(c.get("questions"), list):
+                critique_qmap[c["pitchId"]] = {
+                    q.get("id") for q in c["questions"] if isinstance(q, dict) and q.get("id")
+                }
+
+    seen_pids = set()
+    for i, item in enumerate(data):
+        pfx = f"rebuttals[{i}]"
+        if not isinstance(item, dict):
+            errors.append(f"{pfx}: must be an object.")
+            continue
+        pid = item.get("pitchId")
+        if not pid or not isinstance(pid, str):
+            errors.append(f"{pfx}: missing string 'pitchId'.")
+        elif pid in seen_pids:
+            errors.append(f"{pfx}: duplicate rebuttal for pitchId '{pid}' (max 1 rebuttal round allowed).")
+        else:
+            seen_pids.add(pid)
+
+        ans = item.get("answers")
+        if not isinstance(ans, list) or not ans:
+            errors.append(f"{pfx} ({pid}): 'answers' must be a non-empty list.")
+            continue
+
+        ans_ids = set()
+        for j, a in enumerate(ans):
+            if not isinstance(a, dict) or not a.get("id") or not a.get("response"):
+                errors.append(f"{pfx}.answers[{j}]: must have 'id' and 'response'.")
+                continue
+            if not a.get("evidenceUrl"):
+                errors.append(f"{pfx}.answers[{j}] ({a.get('id')}): missing 'evidenceUrl' or source reference.")
+            ans_ids.add(a["id"])
+
+        if pid in critique_qmap:
+            missing_q = critique_qmap[pid] - ans_ids
+            if missing_q:
+                errors.append(f"{pfx} ({pid}): missing answers for critique IDs {sorted(missing_q)}.")
+
+        total_text = (item.get("summary") or "") + " " + " ".join(
+            a.get("response", "") for a in ans if isinstance(a, dict)
+        )
+        wc = count_english_words(total_text)
+        if wc > WORD_LIMITS["rebuttal"]:
+            errors.append(
+                f"{pfx} ({pid}): rebuttal (summary + answers) is {wc} words (limit: <= {WORD_LIMITS['rebuttal']} words)."
+            )
+    return errors
+
+
+def validate_verdicts(data: Any, max_shortlist: int, critiques: Optional[Any] = None) -> List[str]:
+    errors: List[str] = []
+    if not isinstance(data, list) or not data:
+        return ["04_verdict.json must be a non-empty JSON array of TriageVerdict objects."]
+
+    critique_pids = set()
+    if isinstance(critiques, list):
+        critique_pids = {c.get("pitchId") for c in critiques if isinstance(c, dict) and c.get("pitchId")}
+
+    seen_pids = set()
+    shortlisted_count = 0
+    for i, item in enumerate(data):
+        pfx = f"verdicts[{i}]"
+        if not isinstance(item, dict):
+            errors.append(f"{pfx}: must be an object.")
+            continue
+        pid = item.get("pitchId")
+        if not pid or not isinstance(pid, str):
+            errors.append(f"{pfx}: missing string 'pitchId'.")
+        elif pid in seen_pids:
+            errors.append(f"{pfx}: duplicate pitchId '{pid}'.")
+        else:
+            seen_pids.add(pid)
+
+        fscore = item.get("finalScore")
+        if not is_valid_score_1_to_5(fscore):
+            errors.append(
+                f"{pfx} ({pid}): 'finalScore' must be an integer 1..5 (got {fscore!r})."
+            )
+
+        vconf = item.get("venueConfidence")
+        if not is_valid_score_1_to_5(vconf):
+            errors.append(
+                f"{pfx} ({pid}): 'venueConfidence' must be an integer 1..5 (got {vconf!r})."
+            )
+
+        rec_int = item.get("recommendedIntegration")
+        if rec_int not in VALID_VERDICT_INTEGRATIONS:
+            errors.append(
+                f"{pfx} ({pid}): 'recommendedIntegration' must be one of {sorted(VALID_VERDICT_INTEGRATIONS)} (got {rec_int!r})."
+            )
+
+        decision = item.get("decision")
+        if decision not in VALID_DECISIONS:
+            errors.append(f"{pfx} ({pid}): invalid decision '{decision}' (allowed: {sorted(VALID_DECISIONS)}).")
+        if decision == "shortlisted":
+            shortlisted_count += 1
+
+        rubric = item.get("rubric")
+        if not isinstance(rubric, dict):
+            errors.append(f"{pfx} ({pid}): missing 'rubric' object.")
+        else:
+            for k in RUBRIC_KEYS:
+                val = rubric.get(k)
+                if not is_valid_score_1_to_5(val):
+                    errors.append(f"{pfx} ({pid}): rubric.{k} must be an integer 1..5 (got {val!r}).")
+
+        rationale = item.get("rationale", "")
+        if not rationale or not isinstance(rationale, str):
+            errors.append(f"{pfx} ({pid}): missing string 'rationale'.")
+        else:
+            wc = count_english_words(rationale)
+            if wc > WORD_LIMITS["verdict"]:
+                errors.append(
+                    f"{pfx} ({pid}): rationale is {wc} words (limit: <= {WORD_LIMITS['verdict']} words)."
+                )
+
+    if critique_pids:
+        missing_v = critique_pids - seen_pids
+        if missing_v:
+            errors.append(f"Missing verdicts for critiqued pitchIds: {sorted(missing_v)}.")
+
+    if shortlisted_count > max_shortlist:
+        errors.append(
+            f"Quota exceeded: {shortlisted_count} shortlisted pitches (limit: <= {max_shortlist})."
+        )
+    return errors
+
+
+def render_digest(triage_dir: Path) -> str:
+    pitches = {p["pitchId"]: p for p in load_json(triage_dir / "01_pitches.json")}
+    critiques = {c["pitchId"]: c for c in load_json(triage_dir / "02_critiques.json")}
+    rebuttals = {r["pitchId"]: r for r in load_json(triage_dir / "03_rebuttals.json")}
+    verdicts = load_json(triage_dir / "04_verdict.json")
+
+    def rubric_total(v: Dict[str, Any]) -> int:
+        r = v.get("rubric") or {}
+        return sum(int(r.get(k, 0)) for k in RUBRIC_KEYS)
+
+    verdicts_sorted = sorted(
+        verdicts,
+        key=lambda v: (
+            v.get("decision") == "shortlisted",
+            int(v.get("finalScore", 0)),
+            int(v.get("venueConfidence") or 0),
+            rubric_total(v),
+        ),
+        reverse=True,
+    )
+
+    lines: List[str] = [
+        f"# Editorial Triage & Study Digest ({triage_dir.resolve().name})",
+        "",
+        f"> Generated: {dt.datetime.now().strftime('%Y-%m-%d %H:%M')} | Evaluated: {len(verdicts_sorted)} | "
+        f"Shortlisted: {sum(1 for v in verdicts_sorted if v.get('decision') == 'shortlisted')}",
+        "",
+    ]
+
+    for idx, v in enumerate(verdicts_sorted, start=1):
+        pid = v["pitchId"]
+        p = pitches.get(pid, {})
+        c = critiques.get(pid, {})
+        rb = rebuttals.get(pid, {})
+        rub = v.get("rubric", {})
+        src = p.get("sourceApiRef") or {}
+        ref_link = src.get("url") or (f"https://doi.org/{src['doi']}" if src.get("doi") else "N/A")
+
+        prelim = c.get("preliminaryScore")
+        final = v.get("finalScore")
+        if isinstance(prelim, int) and isinstance(final, int):
+            delta = final - prelim
+            delta_str = f"{delta:+d}" if delta != 0 else "0"
+            ss_score_str = f"`{prelim} -> {final}` ({delta_str})"
+        else:
+            ss_score_str = f"`{final}/5`"
+
+        lines.append(f"## {idx}. [{v['decision'].upper()}] {p.get('title', pid)}")
+        vconf = v.get("venueConfidence")
+        vconf_str = f"`{vconf}/5`" if isinstance(vconf, int) else "`N/A`"
+        journal = src.get("journal") or "Unknown Venue"
+        rec_int = v.get("recommendedIntegration") or p.get("integrationMode") or "N/A"
+        lines.append(
+            f"- **Pitch ID**: `{pid}` | **Study Section Score**: {ss_score_str} | "
+            f"**Venue Confidence**: {vconf_str} (`{journal}`) | "
+            f"**Integration**: `{rec_int}` | "
+            f"**Rubric**: `{rubric_total(v)}/20` "
+            f"(Clarity `{rub.get('biochemClarity')}`, Kernel `{rub.get('kernelReadiness')}`, "
+            f"Demand `{rub.get('userDemand')}`, Safety `{rub.get('maintenanceSafety')}`)"
+        )
+        lines.append(f"- **Source**: {ref_link}")
+        if p.get("oglJustification"):
+            lines.append(f"- **Why LabWeeklyLiteratureDigest ({p.get('integrationMode', 'N/A')})**: {p.get('oglJustification')}")
+        lines.append(f"- **Pitch**: {p.get('summary', '')}")
+        if c.get("questions"):
+            q_str = " ; ".join(f"{q['id']}: {q['question']}" for q in c["questions"])
+            lines.append(f"- **Auditor Critique (Prelim `{prelim}/5`)**: {q_str}")
+        if rb.get("answers"):
+            a_str = " ; ".join(f"{a['id']}: {a['response']} ({a.get('evidenceUrl', '')})" for a in rb["answers"])
+            lines.append(f"- **Searcher Rebuttal**: {a_str}")
+        lines.append(f"- **Final Verdict (`{final}/5`)**: {v.get('rationale', '')}")
+        lines.append("")
+
+    return "\n".join(lines)
+
+
+
+
+def _esc(val: Any) -> str:
+    return html.escape(str(val or ""), quote=True)
+
+
+def render_digest_html(triage_dir: Path) -> str:
+    """Deterministically render 01..04 JSON files into a self-contained, interactive HTML digest (0 LLM Token)."""
+    pitches = {p["pitchId"]: p for p in load_json(triage_dir / "01_pitches.json")}
+    critiques = {c["pitchId"]: c for c in load_json(triage_dir / "02_critiques.json")}
+    rebuttals = {r["pitchId"]: r for r in load_json(triage_dir / "03_rebuttals.json")}
+    verdicts = load_json(triage_dir / "04_verdict.json")
+
+    def rubric_total(v: Dict[str, Any]) -> int:
+        r = v.get("rubric") or {}
+        return sum(int(r.get(k, 0)) for k in RUBRIC_KEYS)
+
+    verdicts_sorted = sorted(
+        verdicts,
+        key=lambda v: (
+            v.get("decision") == "shortlisted",
+            int(v.get("finalScore", 0)),
+            int(v.get("venueConfidence") or 0),
+            rubric_total(v),
+        ),
+        reverse=True,
+    )
+
+    counts = {d: 0 for d in ("shortlisted", "needs_kernel_rfc", "deferred", "rejected")}
+    for v in verdicts_sorted:
+        d = v.get("decision", "")
+        if d in counts:
+            counts[d] += 1
+
+    run_label = triage_dir.resolve().name
+    gen_time = dt.datetime.now().strftime("%Y-%m-%d %H:%M")
+
+    cards_html: List[str] = []
+    for idx, v in enumerate(verdicts_sorted, start=1):
+        pid = v["pitchId"]
+        dec = v.get("decision", "deferred")
+        p = pitches.get(pid, {})
+        c = critiques.get(pid, {})
+        rb = rebuttals.get(pid, {})
+        rub = v.get("rubric") or {}
+        src = p.get("sourceApiRef") or {}
+        ref_link = src.get("url") or (f"https://doi.org/{src['doi']}" if src.get("doi") else "")
+        doi_label = src.get("doi") or ref_link or "N/A"
+
+        prelim = c.get("preliminaryScore")
+        final = v.get("finalScore")
+        if isinstance(prelim, int) and isinstance(final, int):
+            delta = final - prelim
+            if delta > 0:
+                delta_cls, delta_txt = "delta-up", f"+{delta}"
+            elif delta < 0:
+                delta_cls, delta_txt = "delta-down", f"{delta}"
+            else:
+                delta_cls, delta_txt = "delta-flat", "0"
+            score_html = f'<span class="score-pill">{prelim} &rarr; <strong>{final}</strong> <span class="{delta_cls}">({delta_txt})</span></span>'
+        else:
+            score_html = f'<span class="score-pill"><strong>{_esc(final)}/5</strong></span>'
+
+        rub_bars = []
+        for label, key in (("Clarity", "biochemClarity"), ("Kernel", "kernelReadiness"), ("Demand", "userDemand"), ("Safety", "maintenanceSafety")):
+            val = int(rub.get(key, 0))
+            pct = max(0, min(100, val * 20))
+            rub_bars.append(
+                f'<div class="rub-item">'
+                f'<div class="rub-head"><span>{label}</span><strong>{val}/5</strong></div>'
+                f'<div class="rub-track"><div class="rub-fill" style="width:{pct}%"></div></div>'
+                f'</div>'
+            )
+
+        q_items = []
+        for q in (c.get("questions") or []):
+            q_items.append(f'<li><span class="qa-id">{_esc(q.get("id"))}</span> {_esc(q.get("question"))}</li>')
+        q_html = f'<ul class="qa-list">{"".join(q_items)}</ul>' if q_items else '<p class="muted">No questions.</p>'
+
+        a_items = []
+        for a in (rb.get("answers") or []):
+            ev = a.get("evidenceUrl") or ""
+            ev_link = f' <a class="ev-link" href="{_esc(ev)}" target="_blank" rel="noopener">Source &nearr;</a>' if ev.startswith("http") else ""
+            a_items.append(f'<li><span class="qa-id">{_esc(a.get("id"))}</span> {_esc(a.get("response"))}{ev_link}</li>')
+        a_html = f'<ul class="qa-list">{"".join(a_items)}</ul>' if a_items else '<p class="muted">No rebuttal.</p>'
+
+        open_attr = " open" if dec == "shortlisted" else ""
+        vconf = v.get("venueConfidence")
+        vconf_cls = f"conf-{vconf}" if isinstance(vconf, int) and 1 <= vconf <= 5 else "conf-3"
+        vconf_html = f'<span class="conf-pill {vconf_cls}">Venue Conf <strong>{vconf}/5</strong></span>' if isinstance(vconf, int) else ""
+        rec_int = v.get("recommendedIntegration") or p.get("integrationMode") or ""
+        int_labels = {
+            "new_plugin": ("NEW PLUGIN", "int-plugin"),
+            "existing_feature_update": ("FEATURE UPDATE", "int-update"),
+            "none": ("NO BUILD", "int-none"),
+        }
+        if rec_int in int_labels:
+            ilbl, icls = int_labels[rec_int]
+            int_html = f'<span class="int-pill {icls}">{ilbl}</span>'
+        else:
+            int_html = ""
+        why_ogl = p.get("oglJustification") or ""
+        why_ogl_html = f'<div class="why-box"><strong>Why LabWeeklyLiteratureDigest ({_esc((p.get("integrationMode") or "").replace("_", " "))}):</strong> {_esc(why_ogl)}</div>' if why_ogl else ""
+        journal_name = src.get("journal") or ""
+        journal_html = f'<span class="journal-chip">{_esc(journal_name)}</span> &middot; ' if journal_name else ""
+        doi_html = f'<a class="doi-link" href="{_esc(ref_link)}" target="_blank" rel="noopener">{_esc(doi_label)} &nearr;</a>' if ref_link else f'<span class="doi-link">{_esc(doi_label)}</span>'
+
+        cards_html.append(f"""
+        <article class="card dec-{_esc(dec)}" data-decision="{_esc(dec)}">
+          <div class="card-top">
+            <div class="card-badges">
+              <span class="rank">#{idx}</span>
+              <span class="badge badge-{_esc(dec)}">{_esc(dec.replace("_", " ").upper())}</span>
+              {int_html}
+              <span class="pid-chip">{_esc(pid)}</span>
+              {score_html}
+              {vconf_html}
+              <span class="rub-total">Rubric <strong>{rubric_total(v)}/20</strong></span>
+            </div>
+            <h2 class="card-title">{_esc(p.get("title", pid))}</h2>
+            <div class="card-meta">{journal_html}{doi_html}</div>
+          </div>
+
+          <div class="rubric-grid">{"".join(rub_bars)}</div>
+
+          <div class="verdict-box">
+            <div class="verdict-label">Final Study Section Verdict ({_esc(final)}/5)</div>
+            <p>{_esc(v.get("rationale", ""))}</p>
+          </div>
+
+          <details class="sec-details"{open_attr}>
+            <summary>Pitch Summary &amp; LabWeeklyLiteratureDigest Product Fit</summary>
+            {why_ogl_html}
+            <p class="sec-body">{_esc(p.get("summary", ""))}</p>
+          </details>
+
+          <details class="sec-details"{open_attr}>
+            <summary>Auditor Critique (Prelim {_esc(prelim)}/5) &amp; Blocking Questions</summary>
+            <div class="sec-body">{q_html}</div>
+          </details>
+
+          <details class="sec-details"{open_attr}>
+            <summary>Searcher 1-Round Rebuttal</summary>
+            <div class="sec-body">{a_html}</div>
+          </details>
+        </article>
+        """)
+
+    return f"""<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>LabWeeklyLiteratureDigest Editorial Triage &amp; Study Digest ({_esc(run_label)})</title>
+<style>
+  :root {{
+    --bg: #f6f8fa; --surface: #ffffff; --border: #e2e8f0; --text: #0f172a; --muted: #64748b;
+    --green: #059669; --green-bg: #ecfdf5; --indigo: #4f46e5; --indigo-bg: #eef2ff;
+    --amber: #d97706; --amber-bg: #fffbeb; --rose: #e11d48; --rose-bg: #fff1f2;
+    --accent: #2563eb;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{ margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); line-height: 1.55; }}
+  .wrap {{ max-width: 980px; margin: 0 auto; padding: 28px 20px 60px; }}
+  header {{ background: linear-gradient(135deg, #0f172a 0%, #1e293b 100%); color: #fff; border-radius: 14px; padding: 24px 28px; margin-bottom: 20px; }}
+  header h1 {{ margin: 0 0 6px; font-size: 1.45rem; letter-spacing: -0.01em; }}
+  .sub {{ color: #cbd5e1; font-size: 0.88rem; margin-bottom: 16px; }}
+  .kpi-row {{ display: flex; flex-wrap: wrap; gap: 10px; }}
+  .kpi {{ background: rgba(255,255,255,0.1); border: 1px solid rgba(255,255,255,0.14); border-radius: 10px; padding: 8px 14px; font-size: 0.84rem; }}
+  .kpi strong {{ font-size: 1.05rem; margin-left: 6px; }}
+  .toolbar {{ display: flex; flex-wrap: wrap; gap: 10px; align-items: center; justify-content: space-between; margin-bottom: 18px; background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; position: sticky; top: 10px; z-index: 10; box-shadow: 0 2px 8px rgba(15,23,42,0.05); }}
+  .filters {{ display: flex; flex-wrap: wrap; gap: 6px; }}
+  .fbtn {{ border: 1px solid var(--border); background: #fff; color: var(--text); padding: 6px 12px; border-radius: 999px; font-size: 0.82rem; font-weight: 600; cursor: pointer; transition: all .15s; }}
+  .fbtn:hover {{ background: #f1f5f9; }}
+  .fbtn.active {{ background: #0f172a; color: #fff; border-color: #0f172a; }}
+  .tools-right {{ display: flex; gap: 8px; align-items: center; flex: 1; justify-content: flex-end; min-width: 220px; }}
+  #searchBox {{ border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font-size: 0.85rem; width: 220px; max-width: 100%; }}
+  .card {{ background: var(--surface); border: 1px solid var(--border); border-left: 4px solid var(--border); border-radius: 12px; padding: 20px 22px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(15,23,42,0.04); }}
+  .card.dec-shortlisted {{ border-left-color: var(--green); }}
+  .card.dec-needs_kernel_rfc {{ border-left-color: var(--indigo); }}
+  .card.dec-deferred {{ border-left-color: var(--amber); }}
+  .card.dec-rejected {{ border-left-color: var(--rose); }}
+  .card.hidden {{ display: none; }}
+  .card-badges {{ display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; font-size: 0.78rem; }}
+  .rank {{ font-weight: 700; color: var(--muted); }}
+  .badge {{ padding: 3px 9px; border-radius: 999px; font-weight: 700; letter-spacing: 0.02em; }}
+  .badge-shortlisted {{ background: var(--green-bg); color: var(--green); }}
+  .badge-needs_kernel_rfc {{ background: var(--indigo-bg); color: var(--indigo); }}
+  .badge-deferred {{ background: var(--amber-bg); color: var(--amber); }}
+  .badge-rejected {{ background: var(--rose-bg); color: var(--rose); }}
+  .pid-chip {{ font-family: ui-monospace, SFMono-Regular, Menlo, monospace; background: #f1f5f9; color: #334155; padding: 2px 7px; border-radius: 6px; }}
+  .score-pill {{ background: #f8fafc; border: 1px solid var(--border); padding: 2px 9px; border-radius: 999px; }}
+  .conf-pill {{ padding: 2px 9px; border-radius: 999px; font-weight: 600; border: 1px solid transparent; }}
+  .conf-5 {{ background: #ecfdf5; color: #047857; border-color: #a7f3d0; }}
+  .conf-4 {{ background: #eff6ff; color: #1d4ed8; border-color: #bfdbfe; }}
+  .conf-3 {{ background: #f1f5f9; color: #334155; border-color: #cbd5e1; }}
+  .conf-2 {{ background: #fffbeb; color: #b45309; border-color: #fde68a; }}
+  .conf-1 {{ background: #fff1f2; color: #be123c; border-color: #fecdd3; }}
+  .journal-chip {{ font-weight: 600; color: #334155; }}
+  .int-pill {{ padding: 2px 8px; border-radius: 6px; font-weight: 700; font-size: 0.72rem; letter-spacing: 0.03em; }}
+  .int-plugin {{ background: #f3e8ff; color: #7e22ce; }}
+  .int-update {{ background: #e0f2fe; color: #0369a1; }}
+  .int-none {{ background: #f1f5f9; color: #64748b; }}
+  .why-box {{ background: #eff6ff; border-left: 3px solid #3b82f6; border-radius: 6px; padding: 8px 11px; margin: 6px 0 8px; font-size: 0.86rem; color: #1e3a8a; }}
+  .delta-up {{ color: var(--green); font-weight: 700; }}
+  .delta-down {{ color: var(--rose); font-weight: 700; }}
+  .delta-flat {{ color: var(--muted); }}
+  .rub-total {{ color: var(--muted); margin-left: auto; }}
+  .card-title {{ margin: 4px 0 6px; font-size: 1.12rem; line-height: 1.35; }}
+  .card-meta {{ margin-bottom: 14px; font-size: 0.83rem; }}
+  .doi-link, .ev-link {{ color: var(--accent); text-decoration: none; font-weight: 500; }}
+  .doi-link:hover, .ev-link:hover {{ text-decoration: underline; }}
+  .rubric-grid {{ display: grid; grid-template-columns: repeat(4, 1fr); gap: 10px; margin-bottom: 14px; }}
+  @media (max-width: 640px) {{ .rubric-grid {{ grid-template-columns: repeat(2, 1fr); }} }}
+  .rub-item {{ background: #f8fafc; border: 1px solid var(--border); border-radius: 8px; padding: 7px 10px; }}
+  .rub-head {{ display: flex; justify-content: space-between; font-size: 0.76rem; color: var(--muted); margin-bottom: 5px; }}
+  .rub-head strong {{ color: var(--text); }}
+  .rub-track {{ height: 6px; background: #e2e8f0; border-radius: 999px; overflow: hidden; }}
+  .rub-fill {{ height: 100%; background: #3b82f6; border-radius: 999px; }}
+  .verdict-box {{ background: #f8fafc; border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin-bottom: 12px; }}
+  .verdict-label {{ font-size: 0.76rem; font-weight: 700; text-transform: uppercase; letter-spacing: 0.04em; color: #334155; margin-bottom: 4px; }}
+  .verdict-box p {{ margin: 0; font-size: 0.92rem; }}
+  .sec-details {{ border-top: 1px solid #f1f5f9; padding-top: 8px; margin-top: 8px; }}
+  .sec-details summary {{ cursor: pointer; font-weight: 600; font-size: 0.88rem; color: #334155; padding: 4px 0; list-style: none; }}
+  .sec-details summary::before {{ content: "▸ "; color: var(--muted); }}
+  .sec-details[open] summary::before {{ content: "▾ "; }}
+  .sec-body {{ margin: 6px 0 4px; font-size: 0.89rem; color: #334155; }}
+  .qa-list {{ margin: 4px 0; padding-left: 18px; }}
+  .qa-list li {{ margin-bottom: 6px; }}
+  .qa-id {{ display: inline-block; font-family: ui-monospace, Menlo, monospace; font-size: 0.76rem; font-weight: 700; background: #e2e8f0; color: #0f172a; padding: 1px 5px; border-radius: 4px; margin-right: 4px; }}
+  .muted {{ color: var(--muted); }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>LabWeeklyLiteratureDigest Editorial Triage &amp; Study Digest</h1>
+    <div class="sub">Window: <strong>{_esc(run_label)}</strong> &middot; Generated: {_esc(gen_time)}</div>
+    <div class="kpi-row">
+      <div class="kpi">Evaluated<strong>{len(verdicts_sorted)}</strong></div>
+      <div class="kpi">Shortlisted<strong>{counts["shortlisted"]}</strong></div>
+      <div class="kpi">Needs RFC<strong>{counts["needs_kernel_rfc"]}</strong></div>
+      <div class="kpi">Deferred<strong>{counts["deferred"]}</strong></div>
+      <div class="kpi">Rejected<strong>{counts["rejected"]}</strong></div>
+    </div>
+  </header>
+
+  <div class="toolbar">
+    <div class="filters">
+      <button class="fbtn active" data-filter="all">All ({len(verdicts_sorted)})</button>
+      <button class="fbtn" data-filter="shortlisted">Shortlisted ({counts["shortlisted"]})</button>
+      <button class="fbtn" data-filter="needs_kernel_rfc">Needs RFC ({counts["needs_kernel_rfc"]})</button>
+      <button class="fbtn" data-filter="deferred">Deferred ({counts["deferred"]})</button>
+      <button class="fbtn" data-filter="rejected">Rejected ({counts["rejected"]})</button>
+    </div>
+    <div class="tools-right">
+      <input id="searchBox" type="search" placeholder="Filter by keyword, DOI..." />
+      <button class="fbtn" id="toggleAllBtn" type="button">Expand All</button>
+    </div>
+  </div>
+
+  <main id="cards">
+    {"".join(cards_html)}
+  </main>
+</div>
+<script>
+  const btns = document.querySelectorAll('.fbtn[data-filter]');
+  const cards = document.querySelectorAll('.card');
+  const searchBox = document.getElementById('searchBox');
+  const toggleBtn = document.getElementById('toggleAllBtn');
+  let activeFilter = 'all';
+  let allExpanded = false;
+
+  function applyFilters() {{
+    const q = searchBox.value.trim().toLowerCase();
+    cards.forEach(c => {{
+      const matchDec = activeFilter === 'all' || c.dataset.decision === activeFilter;
+      const matchText = !q || c.textContent.toLowerCase().includes(q);
+      c.classList.toggle('hidden', !(matchDec && matchText));
+    }});
+  }}
+  btns.forEach(b => b.addEventListener('click', () => {{
+    btns.forEach(x => x.classList.remove('active'));
+    b.classList.add('active');
+    activeFilter = b.dataset.filter;
+    applyFilters();
+  }}));
+  searchBox.addEventListener('input', applyFilters);
+  toggleBtn.addEventListener('click', () => {{
+    allExpanded = !allExpanded;
+    document.querySelectorAll('.sec-details').forEach(d => d.open = allExpanded);
+    toggleBtn.textContent = allExpanded ? 'Collapse All' : 'Expand All';
+  }});
+</script>
+</body>
+</html>
+"""
+
+
+def main(argv: Optional[Sequence[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="LabWeeklyLiteratureDigest Triage Schema & English Word-Cap Validator")
+    parser.add_argument("--stage", choices=["pitch", "critique", "rebuttal", "verdict"])
+    parser.add_argument("--file", help="Path to JSON file to validate")
+    parser.add_argument("--critique-file", help="Optional 02_critiques.json for 1-to-1 rebuttal/verdict check")
+    parser.add_argument("--max-shortlist", type=int, default=3, help="Max shortlisted pitches per window (default 3)")
+    parser.add_argument("--render-digest", action="store_true", help="Render digest.md from 01..04 JSON files")
+    parser.add_argument("--triage-dir", help="Directory containing 01_pitches.json..04_verdict.json")
+    parser.add_argument("--output", help="Output path for rendered digest.md")
+    parser.add_argument("--output-html", help="Optional output path for rendered digest.html (auto-generated beside digest.md if omitted)")
+    args = parser.parse_args(argv)
+
+    if args.render_digest:
+        if not args.triage_dir:
+            print("ERROR: --triage-dir is required with --render-digest", file=sys.stderr)
+            return 2
+        tdir = Path(args.triage_dir)
+        md = render_digest(tdir)
+        out_path = Path(args.output) if args.output else (tdir / "digest.md")
+        out_path.write_text(md, encoding="utf-8")
+        html_str = render_digest_html(tdir)
+        html_path = Path(args.output_html) if args.output_html else out_path.with_suffix(".html")
+        html_path.write_text(html_str, encoding="utf-8")
+        print(f"OK: rendered digest -> {out_path} & {html_path}")
+        return 0
+
+    if not args.stage or not args.file:
+        parser.error("--stage and --file are required (or use --render-digest --triage-dir DIR)")
+
+    data = load_json(Path(args.file))
+    if args.stage == "pitch":
+        errors = validate_pitches(data)
+    elif args.stage == "critique":
+        errors = validate_critiques(data)
+    elif args.stage == "rebuttal":
+        crit = load_json(Path(args.critique_file)) if args.critique_file else None
+        errors = validate_rebuttals(data, crit)
+    elif args.stage == "verdict":
+        crit = load_json(Path(args.critique_file)) if args.critique_file else None
+        errors = validate_verdicts(data, args.max_shortlist, crit)
+    else:
+        errors = [f"Unknown stage: {args.stage}"]
+
+    if errors:
+        print(f"FAILED ({args.stage}): {len(errors)} validation error(s):", file=sys.stderr)
+        for err in errors:
+            print(f"  - {err}", file=sys.stderr)
+        return 1
+
+    print(f"PASS ({args.stage}): {args.file} meets schema & English word-count caps.")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

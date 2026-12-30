@@ -1,0 +1,641 @@
+# Path: .github/workflows/literature_digest.yml
+# Purpose: Automated Weekly Lab Literature Digest (Searcher <-> Auditor adversarial review + Markdown/HTML report + GitHub Issue + optional Email)
+# Security & Privacy Architecture:
+#   - Workflow-level least-privilege default: `contents: read`.
+#   - Job 1 (`digest-compute`, read-only): runs LLM adversarial screening without write token and uploads validated JSON/MD/HTML artifacts.
+#   - Job 2 (`publish-digest`, scoped write, zero LLM secrets): re-validates JSON via L4, syncs queue/quarantine state even when no report is produced, archives under persistent `report_id` (or `_revN` on forced re-evaluation of already-sent reports), and delivers Issue/Email.
+#   - Email addresses (`EMAIL_TO`, `EMAIL_FROM`, `SMTP_USER`) are read exclusively from GitHub Actions Secrets (never repo files or Variables), and `delivery_status.json` stores ONLY opaque SHA-256 `rcpt_<12hex>` IDs and numeric SMTP codes.
+
+name: LabWeeklyLiteratureDigest Independent Review
+
+on:
+  workflow_run:
+    # Triggers automatically after LabWeeklyLiteratureDigest Harvester succeeds (skips with 0 tokens if candidates are unchanged)
+    workflows: ["LabWeeklyLiteratureDigest Harvester"]
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force re-run (re-evaluate candidates even if previously reviewed)"
+        type: boolean
+        required: false
+        default: false
+      dry_run:
+        description: "Dry run (do not push data/harvester, create GitHub Issue, or send email)"
+        type: boolean
+        required: false
+        default: false
+      mock_agents:
+        description: "Zero-cost test mode (skip LLM calls; use mock data to test validation, HTML/MD rendering, and publishing)"
+        type: boolean
+        required: false
+        default: false
+      open_issue:
+        description: "Automatically open a GitHub Issue with the weekly report"
+        type: boolean
+        required: false
+        default: false
+      retry_report_id:
+        description: "Optional archived report_id (e.g. digest_abc123def456) to retry failed delivery channels without re-running LLMs"
+        required: false
+        default: ""
+      force_resend_email:
+        description: "Allow resending uncertain email recipients for the specified retry_report_id ONLY (use after confirming no email arrived)"
+        type: boolean
+        required: false
+        default: false
+      max_candidates:
+        description: "Max candidate papers fed to Searcher (default 100)"
+        required: false
+        default: ""
+      max_pitches:
+        description: "Max papers selected by Searcher for adversarial review (default 20)"
+        required: false
+        default: ""
+      max_must_read:
+        description: "Max papers marked as must_read in final report (default 5)"
+        required: false
+        default: ""
+      searcher_model:
+        description: "Optional Searcher model override (leave blank to use repo variable or default)"
+        required: false
+        default: ""
+      auditor_model:
+        description: "Optional Auditor model override (leave blank to use repo variable or default)"
+        required: false
+        default: ""
+      searcher_thinking:
+        description: "Optional Searcher thinking level (low/medium/high)"
+        required: false
+        default: ""
+      auditor_thinking:
+        description: "Optional Auditor thinking level (low/medium/high)"
+        required: false
+        default: ""
+      google_search:
+        description: "Rebuttal evidence mode (proxy / rebuttal / all / off)"
+        required: false
+        default: "proxy"
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shares write lock with literature_harvester to prevent data/harvester push conflicts
+  group: ${{ (github.event_name == 'workflow_dispatch' || (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) == 'true') && 'lab-weekly-literature-digest-data-write' || github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  digest-compute:
+    if: ${{ github.event_name == 'workflow_dispatch' || ((vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) == 'true' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      report_id: ${{ steps.digest.outputs.report_id }}
+      produced: ${{ steps.digest.outputs.produced }}
+      state_changed: ${{ steps.digest.outputs.state_changed }}
+      has_artifact: ${{ steps.digest.outputs.has_artifact }}
+      delivery_targets: ${{ steps.digest.outputs.delivery_targets }}
+
+    steps:
+      - name: Clone scripts from branch (read-only, SHA-1 & SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "${{ github.ref_name }}" \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
+            repo-code
+          git -C repo-code remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Checkout isolated data/harvester branch (read-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OBJ_FMT=$(git -C repo-code rev-parse --show-object-format 2>/dev/null || echo "sha1")
+          mkdir -p repo-data
+          cd repo-data
+          git init --object-format="${OBJ_FMT}"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads origin data/harvester >/dev/null 2>&1; then
+            git fetch --depth=1 origin data/harvester
+            git checkout -B data/harvester origin/data/harvester
+          elif [ "${{ github.event_name }}" != workflow_run ]; then
+            echo "Run LabWeeklyLiteratureDigest Harvester before requesting a report." >&2
+            exit 1
+          fi
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Run Weekly Digest Pipeline (Searcher <-> Auditor, read-only job)
+        id: digest
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL || '' }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || '' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
+          SEARCHER_PROVIDER: ${{ vars.SEARCHER_PROVIDER || '' }}
+          SEARCHER_MODEL: ${{ inputs.searcher_model || vars.SEARCHER_MODEL || '' }}
+          AUDITOR_PROVIDER: ${{ vars.AUDITOR_PROVIDER || '' }}
+          AUDITOR_MODEL: ${{ inputs.auditor_model || vars.AUDITOR_MODEL || '' }}
+          LLM_THINKING_LEVEL: ${{ vars.LLM_THINKING_LEVEL || '' }}
+          SEARCHER_THINKING_LEVEL: ${{ inputs.searcher_thinking || vars.SEARCHER_THINKING_LEVEL || '' }}
+          AUDITOR_THINKING_LEVEL: ${{ inputs.auditor_thinking || vars.AUDITOR_THINKING_LEVEL || '' }}
+          MAX_OUTPUT_TOKENS: ${{ vars.MAX_OUTPUT_TOKENS || '' }}
+          GOOGLE_SEARCH_MODE: ${{ inputs.google_search || vars.GOOGLE_SEARCH_MODE || 'proxy' }}
+          # Private review instructions (required only for live review)
+          SEARCHER_SYSTEM_PROMPT: ${{ secrets.DIGEST_SEARCHER_SYSTEM_PROMPT || secrets.SEARCHER_SYSTEM_PROMPT }}
+          AUDITOR_SYSTEM_PROMPT: ${{ secrets.DIGEST_AUDITOR_SYSTEM_PROMPT || secrets.AUDITOR_SYSTEM_PROMPT }}
+          DIGEST_STAGE_PROMPTS: ${{ secrets.DIGEST_STAGE_PROMPTS }}
+          DIGEST_LAB_FOCUS: ${{ secrets.DIGEST_LAB_FOCUS }}
+          DEFENSIVE_DIRECTIVE_SECRET: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET || secrets.OGL_DEFENSIVE_DIRECTIVE_SECRET) || secrets.DEFENSIVE_DIRECTIVE_SECRET }}
+          CANARY_TOKEN: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN || secrets.OGL_CANARY_TOKEN) || secrets.CANARY_TOKEN }}
+          WATCHDOG_ENABLED: ${{ vars.WATCHDOG_ENABLED || '0' }}
+          WATCHDOG_REQUIRED: ${{ vars.WATCHDOG_REQUIRED || '0' }}
+          WATCHDOG_PROVIDER: ${{ vars.WATCHDOG_PROVIDER || '' }}
+          WATCHDOG_MODEL: ${{ vars.WATCHDOG_MODEL || '' }}
+          WATCHDOG_API_KEY: ${{ secrets.WATCHDOG_API_KEY }}
+          WATCHDOG_SYSTEM_PROMPT: ${{ secrets.WATCHDOG_SYSTEM_PROMPT }}
+          INPUT_FORCE: ${{ inputs.force || false }}
+          INPUT_MOCK_AGENTS: ${{ inputs.mock_agents || false }}
+          INPUT_RETRY_REPORT_ID: ${{ inputs.retry_report_id || '' }}
+          INPUT_MAX_CANDIDATES: ${{ inputs.max_candidates || vars.MAX_CANDIDATES || '100' }}
+          INPUT_MAX_PITCHES: ${{ inputs.max_pitches || vars.MAX_PITCHES || '20' }}
+          INPUT_MAX_MUST_READ: ${{ inputs.max_must_read || vars.MAX_MUST_READ || '5' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p run_logs stage/digests stage/current_run
+
+          # Fast path: delivery-only recovery for a specific archived report_id (0 LLM tokens, no artifact needed)
+          if [ -n "${INPUT_RETRY_REPORT_ID}" ]; then
+            if [[ ! "${INPUT_RETRY_REPORT_ID}" =~ ^[A-Za-z0-9_-]+$ ]]; then
+              echo "Invalid archived report ID." >&2
+              exit 1
+            fi
+            if [ ! -f "repo-data/digests/${INPUT_RETRY_REPORT_ID}/digest.md" ]; then
+              echo "ERROR: Archived report '${INPUT_RETRY_REPORT_ID}' not found on data/harvester." >&2
+              exit 1
+            fi
+            echo "Delivery recovery mode for archived report: ${INPUT_RETRY_REPORT_ID}"
+            echo "report_id=${INPUT_RETRY_REPORT_ID}" >> "${GITHUB_OUTPUT}"
+            echo "produced=false" >> "${GITHUB_OUTPUT}"
+            echo "state_changed=false" >> "${GITHUB_OUTPUT}"
+            echo "has_artifact=false" >> "${GITHUB_OUTPUT}"
+            echo "delivery_targets=${INPUT_RETRY_REPORT_ID}" >> "${GITHUB_OUTPUT}"
+            exit 0
+          fi
+
+          # Guard: when auto-triggered by workflow_run, verify upstream harvester actually published (not dry_run)
+          if [ "${{ github.event_name }}" = "workflow_run" ]; then
+            UPSTREAM_ID="${{ github.event.workflow_run.id }}"
+            PUBLISHED_ID="$(cat repo-data/digests/ogl_run_id.txt 2>/dev/null | tr -d '[:space:]' || true)"
+            if [ "${PUBLISHED_ID}" != "${UPSTREAM_ID}" ]; then
+              echo "SKIP: Upstream harvester run ${UPSTREAM_ID} did not publish a new batch (latest_run_id=${PUBLISHED_ID:-none})."
+              echo "report_id=" >> "${GITHUB_OUTPUT}"
+              echo "produced=false" >> "${GITHUB_OUTPUT}"
+              echo "state_changed=false" >> "${GITHUB_OUTPUT}"
+              echo "has_artifact=false" >> "${GITHUB_OUTPUT}"
+              echo "delivery_targets=" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+          fi
+
+          # Copy existing state files into stage/digests so run_digest_pipeline can read & update them
+          for f in last_digested_sha256.txt reviewed_papers.json pending_queue.json quarantined_papers.json; do
+            [ -f "repo-data/digests/${f}" ] && cp -f "repo-data/digests/${f}" "stage/digests/${f}"
+          done
+
+          INPUT_FILE=repo-data/digests/ogl_input.jsonl
+          if [ ! -f "$INPUT_FILE" ]; then INPUT_FILE=repo-data/candidates/latest.jsonl; fi
+          ARGS=(
+            "repo-code/weekly_digest/scripts/run_digest_pipeline.py"
+            "--candidates" "$INPUT_FILE"
+            "--output-dir" "stage/current_run"
+            "--state-file" "stage/digests/last_digested_sha256.txt"
+            "--reviewed-db" "stage/digests/reviewed_papers.json"
+            "--pending-queue" "stage/digests/pending_queue.json"
+            "--quarantined-db" "stage/digests/quarantined_papers.json"
+            "--max-candidates" "${INPUT_MAX_CANDIDATES}"
+            "--max-pitches" "${INPUT_MAX_PITCHES}"
+            "--max-must-read" "${INPUT_MAX_MUST_READ}"
+            "--log-file" "run_logs/digest.log"
+            "--log-level" "INFO"
+          )
+
+          if [ "${INPUT_FORCE}" = "true" ]; then
+            ARGS+=("--force")
+          fi
+          if [ "${INPUT_MOCK_AGENTS}" = "true" ]; then
+            ARGS+=("--mock-agents")
+          fi
+
+          python3 "${ARGS[@]}"
+
+          NEW_REPORT_ID=""
+          PRODUCED="false"
+          if [ -f "stage/current_run/digest.md" ] && [ -f "stage/current_run/report_meta.json" ]; then
+            BASE_REPORT_ID=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["report_id"])' stage/current_run/report_meta.json)
+            # If this logical report_id has ANY prior external delivery activity (full, partial, failed, or uncertain),
+            # preserve the original archive untouched and allocate a new revision ID (_rev2, _rev3, ...).
+            NEW_REPORT_ID=$(python3 repo-code/weekly_digest/scripts/delivery_state.py resolve-revision \
+              --digests-root "repo-data/digests" --base-id "${BASE_REPORT_ID}" --force "${INPUT_FORCE}")
+            if [ "${NEW_REPORT_ID}" != "${BASE_REPORT_ID}" ]; then
+              python3 - "stage/current_run/report_meta.json" "${NEW_REPORT_ID}" "${BASE_REPORT_ID}" << 'PYEOF'
+          import json, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          meta = json.loads(p.read_text(encoding="utf-8"))
+          meta["report_id"] = sys.argv[2]
+          meta["supersedes"] = sys.argv[3]
+          p.write_text(json.dumps(meta, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+            fi
+            mkdir -p "stage/digests/${NEW_REPORT_ID}"
+            cp -rf stage/current_run/. "stage/digests/${NEW_REPORT_ID}/"
+            cp -f "stage/digests/${NEW_REPORT_ID}/digest.md" "stage/digests/latest_digest.md"
+            [ -f "stage/digests/${NEW_REPORT_ID}/digest.html" ] && cp -f "stage/digests/${NEW_REPORT_ID}/digest.html" "stage/digests/latest_digest.html" || true
+            PRODUCED="true"
+          fi
+
+          # Detect whether queue/quarantine/reviewed state changed even when no digest was produced
+          STATE_CHANGED="false"
+          for f in last_digested_sha256.txt reviewed_papers.json pending_queue.json quarantined_papers.json; do
+            if [ -f "stage/digests/${f}" ]; then
+              if [ ! -f "repo-data/digests/${f}" ] || ! cmp -s "stage/digests/${f}" "repo-data/digests/${f}"; then
+                STATE_CHANGED="true"
+              fi
+            fi
+          done
+
+          HAS_ARTIFACT="false"
+          if [ "${PRODUCED}" = "true" ] || [ "${STATE_CHANGED}" = "true" ]; then
+            HAS_ARTIFACT="true"
+          fi
+
+          echo "report_id=${NEW_REPORT_ID}" >> "${GITHUB_OUTPUT}"
+          echo "produced=${PRODUCED}" >> "${GITHUB_OUTPUT}"
+          echo "state_changed=${STATE_CHANGED}" >> "${GITHUB_OUTPUT}"
+          echo "has_artifact=${HAS_ARTIFACT}" >> "${GITHUB_OUTPUT}"
+
+          # Collect newly produced report plus any archived reports with auto-retryable (pending/failed) channels
+          TARGETS=$(python3 repo-code/weekly_digest/scripts/delivery_state.py collect-targets \
+            --digests-root "repo-data/digests" --new-id "${NEW_REPORT_ID}")
+          echo "delivery_targets=${TARGETS}" >> "${GITHUB_OUTPUT}"
+
+      - name: Upload staged digest artifacts & logs (14-day retention)
+        if: ${{ always() && (steps.digest.outputs.has_artifact == 'true' || failure()) }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-run-${{ github.run_number }}
+          path: |
+            run_logs/
+            stage/digests/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish-digest:
+    needs: digest-compute
+    if: ${{ inputs.dry_run != true && inputs.mock_agents != true && (needs.digest-compute.outputs.produced == 'true' || needs.digest-compute.outputs.state_changed == 'true' || needs.digest-compute.outputs.delivery_targets != '') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+
+    steps:
+      - name: Clone trusted scripts from branch (SHA-1 & SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "${{ github.ref_name }}" \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
+            repo-code
+
+      - name: Checkout isolated data/harvester branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          OBJ_FMT=$(git -C repo-code rev-parse --show-object-format 2>/dev/null || echo "sha1")
+          mkdir -p repo-data
+          cd repo-data
+          git init --object-format="${OBJ_FMT}"
+          git config user.name "lab-digest-bot[bot]"
+          git config user.email "lab-digest-bot[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin data/harvester
+          git checkout -B data/harvester origin/data/harvester
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Download staged digest artifacts (only when compute produced report or state changes)
+        if: ${{ needs.digest-compute.outputs.has_artifact == 'true' }}
+        uses: actions/download-artifact@v7
+        with:
+          name: digest-run-${{ github.run_number }}
+          path: downloaded
+
+      - name: Sync state & L4-validate newly produced digest (0 LLM secrets)
+        if: ${{ needs.digest-compute.outputs.produced == 'true' || needs.digest-compute.outputs.state_changed == 'true' }}
+        env:
+          REPORT_ID: ${{ needs.digest-compute.outputs.report_id }}
+          PRODUCED: ${{ needs.digest-compute.outputs.produced }}
+          MAX_PITCHES: ${{ inputs.max_pitches || vars.MAX_PITCHES || '20' }}
+          MAX_MUST_READ: ${{ inputs.max_must_read || vars.MAX_MUST_READ || '5' }}
+          # Email addresses are read strictly from GitHub Secrets (never repo files or Variables)
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          SMTP_HOST: ${{ vars.SMTP_HOST || '' }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EMAIL || vars.OGL_DIGEST_EMAIL) == 'true' && secrets.SMTP_PASS || '' }}
+          OPEN_ISSUE: ${{ (github.event_name != 'workflow_dispatch' && (vars.LAB_WEEKLY_LITERATURE_DIGEST_ISSUES || vars.OGL_DIGEST_ISSUES) == 'true') || inputs.open_issue == true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE_DIGESTS="downloaded/stage/digests"
+          [ -d "downloaded/digests" ] && STAGE_DIGESTS="downloaded/digests"
+          mkdir -p repo-data/digests
+
+          test -d "${STAGE_DIGESTS}" || { echo "Missing staged state" >&2; exit 1; }
+          # Always sync updated queue/quarantine/reviewed state files when state_changed or produced
+          for f in last_digested_sha256.txt reviewed_papers.json pending_queue.json quarantined_papers.json; do
+            [ -f "${STAGE_DIGESTS}/${f}" ] && cp -f "${STAGE_DIGESTS}/${f}" "repo-data/digests/${f}"
+          done
+
+          if [ "${PRODUCED}" = "true" ] && [ -n "${REPORT_ID}" ]; then
+            OUT_DIR="repo-data/digests/${REPORT_ID}"
+            mkdir -p "${OUT_DIR}"
+            # Preserve any existing delivery_status.json on retry of an unsent report_id
+            for f in 01_pitches.json 02_critiques.json 03_rebuttals.json 04_verdict.json report_meta.json; do
+              cp -f "${STAGE_DIGESTS}/${REPORT_ID}/${f}" "${OUT_DIR}/${f}"
+            done
+
+            python3 repo-code/weekly_digest/scripts/security_gates.py validate-hop \
+              --stage pitch --file "${OUT_DIR}/01_pitches.json" \
+              --max-pitches "${MAX_PITCHES}"
+            python3 repo-code/weekly_digest/scripts/security_gates.py validate-hop \
+              --stage critique --file "${OUT_DIR}/02_critiques.json" \
+              --pitch-file "${OUT_DIR}/01_pitches.json"
+            python3 repo-code/weekly_digest/scripts/security_gates.py validate-hop \
+              --stage rebuttal --file "${OUT_DIR}/03_rebuttals.json" \
+              --critique-file "${OUT_DIR}/02_critiques.json"
+            python3 repo-code/weekly_digest/scripts/security_gates.py validate-hop \
+              --stage verdict --file "${OUT_DIR}/04_verdict.json" \
+              --critique-file "${OUT_DIR}/02_critiques.json" \
+              --max-shortlist "${MAX_MUST_READ}"
+            # Deterministically re-render digest.md and digest.html from validated JSONs
+            python3 repo-code/weekly_digest/scripts/validate_digest.py --render-digest \
+              --triage-dir "${OUT_DIR}" --output "${OUT_DIR}/digest.md"
+            cp -f "${OUT_DIR}/digest.md" repo-data/digests/latest_digest.md
+            cp -f "${OUT_DIR}/digest.html" repo-data/digests/latest_digest.html
+
+            # Freeze per-report eligible channels in delivery_status.json using schema-v2 allowlisted opaque IDs ONLY
+            python3 repo-code/weekly_digest/scripts/delivery_state.py init-status \
+              --status-file "${OUT_DIR}/delivery_status.json" \
+              --report-id "${REPORT_ID}" \
+              --open-issue "${OPEN_ISSUE}"
+          fi
+
+      - name: Push digest archive & queue state to data/harvester branch (before notifications)
+        if: ${{ needs.digest-compute.outputs.produced == 'true' || needs.digest-compute.outputs.state_changed == 'true' }}
+        env:
+          REPORT_ID: ${{ needs.digest-compute.outputs.report_id }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd repo-data
+          git add digests/
+          if git diff --cached --quiet; then
+            echo "No digest archive or state changes to push."
+            exit 0
+          fi
+          git commit -m "chore(digest): sync digest archive and queue state (${REPORT_ID:-state-only})"
+          git push origin data/harvester
+
+      - name: Deliver archived reports (GitHub Issue + optional SMTP Email, zero plaintext emails in repo)
+        if: ${{ needs.digest-compute.outputs.delivery_targets != '' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          DELIVERY_TARGETS: ${{ needs.digest-compute.outputs.delivery_targets }}
+          RETRY_REPORT_ID: ${{ inputs.retry_report_id || '' }}
+          ENABLE_ISSUES: ${{ (github.event_name != 'workflow_dispatch' && (vars.LAB_WEEKLY_LITERATURE_DIGEST_ISSUES || vars.OGL_DIGEST_ISSUES) == 'true') || inputs.open_issue == true }}
+          NOTIFY_GITHUB_USERS: ${{ vars.NOTIFY_GITHUB_USERS || '' }}
+          # Email addresses are strictly read from Secrets (defaulting recipient to SMTP_USER if EMAIL_TO is unset)
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          SMTP_HOST: ${{ vars.SMTP_HOST || '' }}
+          SMTP_PORT: ${{ vars.SMTP_PORT || '587' }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EMAIL || vars.OGL_DIGEST_EMAIL) == 'true' && secrets.SMTP_PASS || '' }}
+          FORCE_RESEND_EMAIL: ${{ inputs.force_resend_email || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          DELIVERY_ERROR=0
+          IFS=',' read -ra TARGET_LIST <<< "${DELIVERY_TARGETS}"
+          for TARGET_ID in "${TARGET_LIST[@]}"; do
+            TARGET_ID="$(echo "${TARGET_ID}" | tr -d '[:space:]')"
+            [ -z "${TARGET_ID}" ] && continue
+            OUT_DIR="repo-data/digests/${TARGET_ID}"
+            STATUS_FILE="${OUT_DIR}/delivery_status.json"
+            if [ ! -f "${OUT_DIR}/digest.md" ]; then
+              echo "ERROR: Archived report '${TARGET_ID}' is missing digest.md on data/harvester." >&2
+              DELIVERY_ERROR=1
+              continue
+            fi
+
+            # --- Channel 1: GitHub Issue (strictly honors per-report issue_status; skips 'sent' and 'skipped') ---
+            ISSUE_STATUS=$(python3 - "${STATUS_FILE}" << 'PYEOF'
+          import json, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          st = json.loads(p.read_text("utf-8")) if p.exists() else {}
+          print(st.get("issue_status", "sent" if st.get("issue_number") else "skipped"))
+          PYEOF
+          )
+            if [ "$ENABLE_ISSUES" != "true" ]; then ISSUE_STATUS=skipped; fi
+            if [ "${ISSUE_STATUS}" = "pending" ] || [ "${ISSUE_STATUS}" = "failed" ]; then
+              gh label create "weekly-digest" --repo "${{ github.repository }}" --color "0E8A16" --description "Automated LabWeeklyLiteratureDigest" || true
+              ISSUE_BODY_FILE="${OUT_DIR}/issue_body.md"
+              python3 - "${OUT_DIR}/digest.md" "${ISSUE_BODY_FILE}" << 'PYEOF'
+          import sys
+          from pathlib import Path
+          text = Path(sys.argv[1]).read_text(encoding="utf-8")
+          if len(text) > 60000:
+              text = text[:60000] + "\n\n---\n_Report truncated to fit GitHub Issue size limit. View the full report in `data/harvester` (`digests/latest_digest.html`)._\n"
+          Path(sys.argv[2]).write_text(text, encoding="utf-8")
+          PYEOF
+              if [ -n "${NOTIFY_GITHUB_USERS}" ]; then
+                MENTIONS=""
+                IFS=',' read -ra USERS <<< "${NOTIFY_GITHUB_USERS}"
+                for u in "${USERS[@]}"; do
+                  u_clean="$(echo "${u}" | tr -d '[:space:]@')"
+                  [ -n "${u_clean}" ] && MENTIONS="${MENTIONS} @${u_clean}"
+                done
+                [ -n "${MENTIONS}" ] && printf '\n---\n_Weekly Digest Notification:%s_\n' "${MENTIONS}" >> "${ISSUE_BODY_FILE}"
+              fi
+
+              ISSUE_TITLE="[LabWeeklyLiteratureDigest] Literature Report (${TARGET_ID})"
+              set +e
+              EXISTING_JSON=$(gh issue list --repo "${{ github.repository }}" --state all --search "${ISSUE_TITLE} in:title" --json number,title)
+              LIST_RC=$?
+              set -e
+              if [ "${LIST_RC}" -ne 0 ]; then
+                echo "ERROR: gh issue list failed for ${TARGET_ID}; failing closed (will not duplicate)."
+                python3 - "${STATUS_FILE}" "failed" "gh_issue_list_failed" << 'PYEOF'
+          import json, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          st = json.loads(p.read_text("utf-8")) if p.exists() else {}
+          st["issue_status"] = sys.argv[2]
+          st["issue_error"] = sys.argv[3]
+          p.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+                DELIVERY_ERROR=1
+              else
+                EXISTING_NUM=$(printf '%s' "${EXISTING_JSON}" | python3 -c 'import json,sys; t=sys.argv[1]; items=json.load(sys.stdin); print(next((str(x["number"]) for x in items if x.get("title")==t), ""))' "${ISSUE_TITLE}")
+                set +e
+                if [ -n "${EXISTING_NUM}" ]; then
+                  gh issue edit "${EXISTING_NUM}" --repo "${{ github.repository }}" --body-file "${ISSUE_BODY_FILE}"
+                  ISSUE_RC=$?
+                else
+                  ISSUE_URL=$(gh issue create --repo "${{ github.repository }}" --title "${ISSUE_TITLE}" --label "weekly-digest" --body-file "${ISSUE_BODY_FILE}")
+                  ISSUE_RC=$?
+                  EXISTING_NUM="${ISSUE_URL##*/}"
+                fi
+                set -e
+                if [ "${ISSUE_RC}" -eq 0 ] && [ -n "${EXISTING_NUM}" ]; then
+                  echo "Delivered GitHub Issue #${EXISTING_NUM} for ${TARGET_ID}"
+                  python3 - "${STATUS_FILE}" "${EXISTING_NUM}" << 'PYEOF'
+          import json, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          st = json.loads(p.read_text("utf-8")) if p.exists() else {}
+          st["issue_status"] = "sent"
+          st["issue_number"] = sys.argv[2]
+          st.pop("issue_error", None)
+          p.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+                else
+                  echo "ERROR: Failed to publish GitHub Issue for ${TARGET_ID}"
+                  python3 - "${STATUS_FILE}" << 'PYEOF'
+          import json, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          st = json.loads(p.read_text("utf-8")) if p.exists() else {}
+          st["issue_status"] = "failed"
+          p.write_text(json.dumps(st, indent=2) + "\n", encoding="utf-8")
+          PYEOF
+                  DELIVERY_ERROR=1
+                fi
+              fi
+              rm -f "${ISSUE_BODY_FILE}"
+            fi
+
+            # --- Channel 2: Optional SMTP Email (opaque rcpt_ids in git; addresses resolved in-memory from Secrets) ---
+            EMAIL_STATUS=$(python3 - "${STATUS_FILE}" << 'PYEOF'
+          import json, sys
+          from pathlib import Path
+          p = Path(sys.argv[1])
+          st = json.loads(p.read_text("utf-8")) if p.exists() else {}
+          print(st.get("email_status", "sent" if st.get("email_sent") else "skipped"))
+          PYEOF
+          )
+            ALLOW_UNCERTAIN_RETRY="false"
+            ALLOW_UNRESOLVED_RETRY="false"
+            if [ -n "${RETRY_REPORT_ID}" ] && [ "${TARGET_ID}" = "${RETRY_REPORT_ID}" ]; then
+              ALLOW_UNRESOLVED_RETRY="true"
+              if [ "${FORCE_RESEND_EMAIL}" = "true" ]; then
+                ALLOW_UNCERTAIN_RETRY="true"
+              fi
+            fi
+
+            if [ "${EMAIL_STATUS}" = "pending" ] || [ "${EMAIL_STATUS}" = "failed" ] || { [ "${EMAIL_STATUS}" = "uncertain" ] && [ "${ALLOW_UNCERTAIN_RETRY}" = "true" ]; } || { { [ "${EMAIL_STATUS}" = "unresolved_recipients" ] || [ "${EMAIL_STATUS}" = "permanent_failure" ]; } && [ "${ALLOW_UNRESOLVED_RETRY}" = "true" ]; }; then
+              if [ -z "${SMTP_PASS}" ] || [ -z "${SMTP_HOST}" ] || [ -z "${SMTP_USER}" ]; then
+                echo "Skipping SMTP email for ${TARGET_ID}: SMTP credentials not configured."
+              else
+                # Migrate/sanitize legacy state and resolve opaque recipient IDs without expanding original scope
+                ATTEMPT_IDS=$(python3 repo-code/weekly_digest/scripts/delivery_state.py select-attempts \
+                  --status-file "${STATUS_FILE}" --allow-uncertain "${ALLOW_UNCERTAIN_RETRY}" --allow-unresolved "${ALLOW_UNRESOLVED_RETRY}")
+                if [ -n "${ATTEMPT_IDS}" ]; then
+                  # Persist 'uncertain' with allowlisted schema-v2 opaque IDs ONLY before sending
+                  python3 repo-code/weekly_digest/scripts/delivery_state.py mark-inflight \
+                    --status-file "${STATUS_FILE}" --attempt-ids "${ATTEMPT_IDS}"
+                  (
+                    cd repo-data
+                    git add "digests/${TARGET_ID}/delivery_status.json"
+                    git diff --cached --quiet || { git commit -m "chore(digest): mark email attempt in-flight (${TARGET_ID})" && git push origin data/harvester; }
+                  )
+
+                  RESULT_FILE="${OUT_DIR}/email_send_result.json"
+                  rm -f "${RESULT_FILE}"
+                  set +e
+                  # Resolve secret addresses strictly in-memory inside Python and invoke send_email.py via env (no CLI exposure)
+                  python3 - "${OUT_DIR}" "${TARGET_ID}" "${ATTEMPT_IDS}" "${RESULT_FILE}" << 'PYEOF'
+          import hashlib, os, subprocess, sys
+          from pathlib import Path
+          out_dir, target_id, attempt_csv, result_file = sys.argv[1:5]
+          want = {x.strip() for x in attempt_csv.split(",") if x.strip()}
+          raw_to = os.environ.get("EMAIL_TO", "").strip() or os.environ.get("SMTP_USER", "").strip()
+          selected = [
+              r.strip() for r in raw_to.split(",")
+              if r.strip() and f"rcpt_{hashlib.sha256(r.strip().lower().encode('utf-8')).hexdigest()[:12]}" in want
+          ]
+          if not selected:
+              raise SystemExit("No matching recipients for archived IDs")
+          env = dict(os.environ)
+          env["EMAIL_TO"] = ",".join(selected)
+          proc = subprocess.run(
+              [
+                  sys.executable,
+                  "repo-code/scripts/send_email.py",
+                  "--md", f"{out_dir}/digest.md",
+                  "--html", f"{out_dir}/digest.html",
+                  "--subject", f"[LabWeeklyLiteratureDigest] Literature Report ({target_id})",
+                  "--result-json", result_file,
+              ],
+              env=env,
+          )
+          raise SystemExit(proc.returncode)
+          PYEOF
+                  MAIL_RC=$?
+                  set -e
+
+                  python3 repo-code/weekly_digest/scripts/delivery_state.py record-result \
+                    --status-file "${STATUS_FILE}" \
+                    --result-file "${RESULT_FILE}" \
+                    --rc "${MAIL_RC}" \
+                    --attempt-ids "${ATTEMPT_IDS}"
+                  rm -f "${RESULT_FILE}"
+                  if [ "${MAIL_RC}" -ne 0 ]; then
+                    DELIVERY_ERROR=1
+                  fi
+                fi
+              fi
+            elif [ "${EMAIL_STATUS}" = "uncertain" ]; then
+              echo "WARNING: Skipping SMTP email for ${TARGET_ID}: outcome uncertain. Pass retry_report_id=${TARGET_ID} and force_resend_email=true only after verifying no email arrived."
+            elif [ "${EMAIL_STATUS}" = "permanent_failure" ]; then
+              echo "WARNING: Skipping SMTP email for ${TARGET_ID}: permanent recipient refusal(s) recorded. Verify EMAIL_TO secret addresses."
+            elif [ "${EMAIL_STATUS}" = "unresolved_recipients" ]; then
+              echo "WARNING: Skipping SMTP email for ${TARGET_ID}: one or more original recipient IDs are no longer present in EMAIL_TO secret. Restore them in EMAIL_TO and re-run with retry_report_id=${TARGET_ID}."
+            fi
+
+            # Sync delivery_status.json after each target
+            (
+              cd repo-data
+              git add "digests/${TARGET_ID}/delivery_status.json"
+              git diff --cached --quiet || { git commit -m "chore(digest): record delivery status (${TARGET_ID})" && git push origin data/harvester; }
+            )
+          done
+
+          exit "${DELIVERY_ERROR}"

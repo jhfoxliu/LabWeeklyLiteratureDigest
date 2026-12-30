@@ -1,0 +1,51 @@
+# Path: .github/workflows/security_ci.yml
+# Purpose: Read-only, zero-secret CI gate verifying Python syntax and security regression tests on every PR & push.
+
+name: LabWeeklyLiteratureDigest Security & Unit Tests CI
+
+on:
+  pull_request:
+    branches: ["main"]
+  push:
+    branches: ["main"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  security-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Clone repository (read-only, SHA-1 & SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" repo
+          git -C repo fetch --depth=1 origin "${{ github.sha }}"
+          git -C repo checkout --detach FETCH_HEAD
+          git -C repo remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Syntax check (py_compile)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd repo
+          python3 -m py_compile scripts/*.py tests/*.py
+
+      - name: Run unit & security regression tests (0 secrets, 0 network)
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd repo
+          python3 -m unittest discover -s tests -v
+          python3 -m unittest discover -s weekly_digest/tests -v

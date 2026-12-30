@@ -1,0 +1,333 @@
+# Path: .github/workflows/vendor_watch.yml
+# Purpose: LabWeeklyLiteratureDigest Tuesday Vendor Enzyme & Molecular Tool Watch (staggered from Monday Literature Harvester)
+# Security Architecture:
+#   - Workflow-level least-privilege default: `contents: read`.
+#   - Job 1 (`vendor-watch`, read-only): fetches vendor feeds, runs Watchdog + Searcher -> L4 -> Auditor -> L4,
+#     strips git credentials after clone, and uploads validated JSON/MD artifacts without write permissions.
+#   - Job 2 (`publish-vendor-watch`, scoped write, zero LLM secrets): downloads artifact, re-validates JSON via L4,
+#     ingests into `registry/`, opens digest Issue, and pushes to isolated `data/harvester`.
+
+name: LabWeeklyLiteratureDigest Vendor Tool Watch
+
+on:
+  schedule:
+    # Every Tuesday at UTC 02:00 (staggered from Monday Literature Harvester)
+    - cron: "0 2 * * 2"
+  workflow_dispatch:
+    inputs:
+      dry_run:
+        description: "Dry run (do not push data/harvester or open Issue)"
+        type: boolean
+        required: false
+        default: false
+      mock_vendors:
+        description: "Use built-in mock vendor items (skip live vendor HTTP fetches)"
+        type: boolean
+        required: false
+        default: false
+      mock_agents:
+        description: "Zero-cost test mode (skip LLM calls)"
+        type: boolean
+        required: false
+        default: false
+      open_issue:
+        description: "Automatically open GitHub Issue when new vendor items are triaged"
+        type: boolean
+        required: false
+        default: true
+      max_pitches:
+        description: "Maximum new vendor items pitched per run (default 10)"
+        required: false
+        default: "10"
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shared write lock across literature_harvester, literature_triage, vendor_watch, and issue_responder
+  group: lab-weekly-literature-digest-data-write
+  cancel-in-progress: false
+
+jobs:
+  vendor-watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      run_tag: ${{ steps.harvest.outputs.run_tag }}
+      new_count: ${{ steps.harvest.outputs.new_count }}
+      produced: ${{ steps.triage.outputs.produced }}
+
+    steps:
+      - name: Clone scripts from branch (read-only, SHA-1 & SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "${{ github.ref_name }}" \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
+            repo-code
+          git -C repo-code remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Checkout isolated data/harvester branch (read-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OBJ_FMT=$(git -C repo-code rev-parse --show-object-format 2>/dev/null || echo "sha1")
+          mkdir -p repo-data
+          cd repo-data
+          git init --object-format="${OBJ_FMT}"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads origin data/harvester >/dev/null 2>&1; then
+            git fetch --depth=1 origin data/harvester
+            git checkout -B data/harvester origin/data/harvester
+          else
+            git checkout --orphan data/harvester
+          fi
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Harvest vendor catalogs & diff against registry (0 LLM tokens)
+        id: harvest
+        shell: bash
+        run: |
+          set -euo pipefail
+          RUN_TAG="$(date -u +%G-W%V_%Y%m%d)"
+          echo "run_tag=${RUN_TAG}" >> "${GITHUB_OUTPUT}"
+          echo "out_dir=stage/vendor_triage/${RUN_TAG}" >> "${GITHUB_OUTPUT}"
+          mkdir -p stage/candidates "stage/vendor_triage/${RUN_TAG}"
+
+          ARGS=(
+            "repo-code/scripts/harvest_vendors.py"
+            "--config" "repo-code/scripts/vendor_watch_config.json"
+            "--registry-dir" "repo-data/registry"
+            "--out-all" "stage/candidates/vendor_all.jsonl"
+            "--out-new" "stage/candidates/vendor_new.jsonl"
+          )
+          if [ "${{ inputs.mock_vendors }}" = "true" ]; then
+            ARGS+=("--mock-vendors")
+          fi
+          python3 "${ARGS[@]}"
+
+      - name: Run dedicated Vendor Adversarial Triage (compute-only, skipped if 0 new items)
+        id: triage
+        if: ${{ steps.harvest.outputs.new_count != '0' }}
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN || secrets.OGL_CANARY_TOKEN) }}
+          VENDOR_TRIAGE_PROMPTS: ${{ secrets.VENDOR_TRIAGE_PROMPTS }}
+          WATCHDOG_REQUIRED: ${{ vars.WATCHDOG_REQUIRED }}
+          LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET || secrets.OGL_DEFENSIVE_DIRECTIVE_SECRET) }}
+          WATCHDOG_ENABLED: ${{ vars.WATCHDOG_ENABLED }}
+          WATCHDOG_PROVIDER: ${{ vars.WATCHDOG_PROVIDER }}
+          WATCHDOG_MODEL: ${{ vars.WATCHDOG_MODEL }}
+          WATCHDOG_API_KEY: ${{ secrets.WATCHDOG_API_KEY }}
+          WATCHDOG_SYSTEM_PROMPT: ${{ secrets.WATCHDOG_SYSTEM_PROMPT }}
+          MAX_OUTPUT_TOKENS: ${{ vars.MAX_OUTPUT_TOKENS }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || '' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL || '' }}
+          SEARCHER_MODEL: ${{ vars.SEARCHER_MODEL || vars.LLM_MODEL || '' }}
+          AUDITOR_MODEL: ${{ vars.AUDITOR_MODEL || vars.LLM_MODEL || '' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARGS=(
+            "repo-code/scripts/run_vendor_triage.py"
+            "--candidates" "stage/candidates/vendor_new.jsonl"
+            "--output-dir" "${{ steps.harvest.outputs.out_dir }}"
+            "--registry-dir" "repo-data/registry"
+            "--max-pitches" "${{ inputs.max_pitches || '10' }}"
+            "--run-tag" "${{ steps.harvest.outputs.run_tag }}"
+            "--skip-registry-write"
+          )
+          if [ "${{ inputs.mock_agents }}" = "true" ]; then
+            ARGS+=("--mock-agents")
+          fi
+          python3 "${ARGS[@]}"
+
+      - name: Upload staged vendor watch payload (14-day retention)
+        if: always() && steps.harvest.outputs.out_dir != ''
+        uses: actions/upload-artifact@v7
+        with:
+          name: vendor-watch-${{ github.run_number }}
+          path: stage/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish-vendor-watch:
+    needs: vendor-watch
+    if: ${{ inputs.dry_run != true && needs.vendor-watch.outputs.new_count != '0' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+
+    steps:
+      - name: Clone trusted scripts from branch (SHA-1 & SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "${{ github.ref_name }}" \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
+            repo-code
+
+      - name: Checkout isolated data/harvester branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          OBJ_FMT=$(git -C repo-code rev-parse --show-object-format 2>/dev/null || echo "sha1")
+          mkdir -p repo-data
+          cd repo-data
+          git init --object-format="${OBJ_FMT}"
+          git config user.name "LabWeeklyLiteratureDigest-vendor-watch[bot]"
+          git config user.email "LabWeeklyLiteratureDigest-vendor-watch[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads origin data/harvester >/dev/null 2>&1; then
+            git fetch --depth=1 origin data/harvester
+            git checkout -B data/harvester origin/data/harvester
+          else
+            git checkout --orphan data/harvester
+          fi
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Download staged vendor watch payload
+        uses: actions/download-artifact@v7
+        with:
+          name: vendor-watch-${{ github.run_number }}
+          path: stage
+
+      - name: Re-validate staged JSON via L4 & ingest into registry (0 LLM secrets)
+        env:
+          RUN_TAG: ${{ needs.vendor-watch.outputs.run_tag }}
+          PRODUCED: ${{ needs.vendor-watch.outputs.produced }}
+          MAX_PITCHES: ${{ inputs.max_pitches || '10' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p repo-data/candidates "repo-data/vendor_triage/${RUN_TAG}"
+          [ -f stage/candidates/vendor_all.jsonl ] && cp -f stage/candidates/vendor_all.jsonl repo-data/candidates/vendor_all.jsonl
+          [ -f stage/candidates/vendor_new.jsonl ] && cp -f stage/candidates/vendor_new.jsonl repo-data/candidates/vendor_new.jsonl
+
+          if [ "${PRODUCED}" = "true" ]; then
+            STAGE_OUT="stage/vendor_triage/${RUN_TAG}"
+            DEST_OUT="repo-data/vendor_triage/${RUN_TAG}"
+            python3 - "${STAGE_OUT}" "${DEST_OUT}" "repo-data/candidates/vendor_new.jsonl" "repo-data/registry" "${MAX_PITCHES}" << 'PYEOF'
+          import json, shutil, sys
+          from pathlib import Path
+          sys.path.insert(0, "repo-code/scripts")
+          import lab_weekly_literature_digest_security_gates as sg
+          from registry_db import RegistryDB
+
+          stage_out, dest_out, cand_path, reg_dir, max_pitches = (
+              Path(sys.argv[1]), Path(sys.argv[2]), Path(sys.argv[3]), Path(sys.argv[4]), int(sys.argv[5])
+          )
+          new_items = [json.loads(ln) for ln in cand_path.read_text("utf-8").splitlines() if ln.strip()]
+          allowed_ids = {it["item_id"] for it in new_items if isinstance(it, dict) and it.get("item_id")}
+          pitches_doc = json.loads((stage_out / "01_pitches.json").read_text("utf-8"))
+          verdict_doc = json.loads((stage_out / "04_verdict.json").read_text("utf-8"))
+
+          p_errs, pitches_doc = sg.validate_vendor_triage_hop("pitch", pitches_doc, allowed_item_ids=allowed_ids, max_pitches=max_pitches)
+          if p_errs:
+              raise RuntimeError(f"Publish-job L4 pitch re-validation failed: {p_errs}")
+          v_errs, verdict_doc = sg.validate_vendor_triage_hop("verdict", verdict_doc, allowed_item_ids=allowed_ids, max_shortlist=max(3, max_pitches))
+          if v_errs:
+              raise RuntimeError(f"Publish-job L4 verdict re-validation failed: {v_errs}")
+
+          dest_out.mkdir(parents=True, exist_ok=True)
+          (dest_out / "01_pitches.json").write_text(json.dumps(pitches_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          (dest_out / "04_verdict.json").write_text(json.dumps(verdict_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+          for fname in ("vendor_digest.md", "security_events.jsonl"):
+              if (stage_out / fname).exists():
+                  shutil.copy2(stage_out / fname, dest_out / fname)
+
+          db = RegistryDB(reg_dir)
+          for it in new_items:
+              db.register_item(
+                  source_type="vendor",
+                  raw_id=it["item_id"],
+                  title=it.get("title", ""),
+                  vendor=it.get("vendor"),
+                  catalog_id=it.get("catalog_id"),
+                  url=it.get("url"),
+                  status="not_selected",
+                  actor="vendor-harvester",
+                  note="Discovered by Tuesday Vendor Tool Watch",
+                  skip_if_exists=True,
+              )
+          db.rebuild()
+          n = db.ingest_triage_verdict(dest_out / "04_verdict.json", dest_out / "01_pitches.json", source_type="vendor", actor="auditor:vendor-triage")
+          print(f"[publish-vendor-watch] Re-validated & ingested {n} verdicts.")
+          PYEOF
+          fi
+
+      - name: Open GitHub Issue for new vendor tools & link Issue number in registry
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.open_issue == true) && needs.vendor-watch.outputs.produced == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_TAG: ${{ needs.vendor-watch.outputs.run_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="repo-data/vendor_triage/${RUN_TAG}"
+          gh label create "vendor-digest" --repo "${{ github.repository }}" --color "5319E7" --description "Automated LabWeeklyLiteratureDigest Vendor Tool Watch digest" --force || true
+          ISSUE_URL=$(gh issue create \
+            --repo "${{ github.repository }}" \
+            --title "[Vendor Watch] LabWeeklyLiteratureDigest New Commercial Enzymes & Tools (${RUN_TAG})" \
+            --label "vendor-digest" \
+            --body-file "${OUT_DIR}/vendor_digest.md")
+          ISSUE_NUM="${ISSUE_URL##*/}"
+          echo "Created Vendor Watch Issue #${ISSUE_NUM}: ${ISSUE_URL}"
+
+          if [[ "${ISSUE_NUM}" =~ ^[0-9]+$ ]] && [ -f "${OUT_DIR}/04_verdict.json" ]; then
+            python3 - "${OUT_DIR}/04_verdict.json" "${ISSUE_NUM}" "${ISSUE_URL}" << 'PYEOF'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "repo-code/scripts")
+          from registry_db import RegistryDB
+
+          verdict = json.loads(Path(sys.argv[1]).read_text("utf-8"))
+          issue_num = int(sys.argv[2])
+          issue_url = sys.argv[3]
+          db = RegistryDB("repo-data/registry")
+          items = db.load_items()
+          for v in verdict.get("verdicts", []):
+              iid = v.get("itemId")
+              if iid and iid in items:
+                  db.transition(
+                      item_id=iid,
+                      to_status=items[iid]["status"],
+                      actor="LabWeeklyLiteratureDigest-vendor-watch[bot]",
+                      action="link_vendor_issue",
+                      issue_number=issue_num,
+                      ref_url=issue_url,
+                      note=f"Linked to vendor digest issue #{issue_num}",
+                      force=True,
+                  )
+          PYEOF
+          fi
+
+      - name: Push vendor watch archive & registry to data/harvester branch
+        env:
+          RUN_TAG: ${{ needs.vendor-watch.outputs.run_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd repo-data
+          git add candidates/vendor_*.jsonl vendor_triage/ registry/
+          if git diff --cached --quiet; then
+            echo "No vendor watch changes to push."
+            exit 0
+          fi
+          git commit -m "chore(vendor-watch): publish vendor digest & sync registry (${RUN_TAG})"
+          git push origin data/harvester

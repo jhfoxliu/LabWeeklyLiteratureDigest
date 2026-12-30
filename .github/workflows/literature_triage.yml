@@ -1,0 +1,373 @@
+# Path: .github/workflows/literature_triage.yml
+# Purpose: Automated LabWeeklyLiteratureDigest Adversarial Triage (Searcher <-> Auditor Study Section) + unified persistent database ingestion + weekly digest Issue publishing
+# Security Architecture:
+#   - Workflow-level least-privilege default: `contents: read`.
+#   - Job 1 (`triage-compute`, read-only): runs LLM adversarial triage without write token and uploads validated JSON/MD/HTML artifacts.
+#   - Job 2 (`publish-triage`, scoped write, zero LLM secrets): re-validates JSON via L4, ingests into `registry/`, opens Issue, and pushes `data/harvester`.
+
+name: LabWeeklyLiteratureDigest Triage & Digest
+
+on:
+  workflow_run:
+    # Strict ordering: triggers automatically only after the Harvester workflow succeeds (skips with 0 tokens if data is unchanged)
+    workflows: ["LabWeeklyLiteratureDigest Harvester"]
+    types:
+      - completed
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force re-run (even if latest.jsonl hash is unchanged)"
+        type: boolean
+        required: false
+        default: false
+      dry_run:
+        description: "Dry run (do not push data/harvester or create GitHub Issue)"
+        type: boolean
+        required: false
+        default: false
+      mock_agents:
+        description: "Zero-cost test mode (skip LLM calls; use mock data to test validation, HTML rendering, and downstream steps)"
+        type: boolean
+        required: false
+        default: false
+      open_issue:
+        description: "Automatically create a weekly digest Issue for human review"
+        type: boolean
+        required: false
+        default: true
+      max_candidates:
+        description: "Max candidate pool size fed to Searcher (default 100)"
+        required: false
+        default: ""
+      max_pitches:
+        description: "Max papers selected by Searcher for adversarial review (default 20)"
+        required: false
+        default: ""
+      max_shortlist:
+        description: "Max shortlisted papers in final verdict (default 10)"
+        required: false
+        default: ""
+      searcher_model:
+        description: "Searcher model override (OpenAI gpt-6.2-sol, Gemini gemini-helium)"
+        required: false
+        default: ""
+      auditor_model:
+        description: "Auditor model override (OpenAI gpt-6.2-sol, Gemini gemini-4-neon)"
+        required: false
+        default: ""
+      searcher_thinking:
+        description: "Searcher thinking level (low/medium/high/xhigh, default medium)"
+        required: false
+        default: "medium"
+      auditor_thinking:
+        description: "Auditor thinking level (low/medium/high/xhigh, default medium)"
+        required: false
+        default: "medium"
+      google_search:
+        description: "Gemini Google Search grounding mode (rebuttal / all / off)"
+        required: false
+        default: "rebuttal"
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shares write lock with harvester, vendor-watch, and issue-responder to queue runs and prevent data/harvester push conflicts
+  group: lab-weekly-literature-digest-data-write
+  cancel-in-progress: false
+
+jobs:
+  triage-compute:
+    if: ${{ github.event_name == 'workflow_dispatch' || github.event.workflow_run.conclusion == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    outputs:
+      run_tag: ${{ steps.triage.outputs.run_tag }}
+      produced: ${{ steps.triage.outputs.produced }}
+
+    steps:
+      - name: Clone scripts from branch (read-only, SHA-1 & SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "${{ github.ref_name }}" \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
+            repo-code
+          git -C repo-code remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Checkout isolated data/harvester branch (read-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OBJ_FMT=$(git -C repo-code rev-parse --show-object-format 2>/dev/null || echo "sha1")
+          mkdir -p repo-data
+          cd repo-data
+          git init --object-format="${OBJ_FMT}"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin data/harvester
+          git checkout -B data/harvester origin/data/harvester
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Run Adversarial Triage (Searcher <-> Auditor, read-only job)
+        id: triage
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN || secrets.OGL_CANARY_TOKEN) }}
+          SEARCHER_SYSTEM_PROMPT: ${{ secrets.SEARCHER_SYSTEM_PROMPT }}
+          AUDITOR_SYSTEM_PROMPT: ${{ secrets.AUDITOR_SYSTEM_PROMPT }}
+          WATCHDOG_REQUIRED: ${{ vars.WATCHDOG_REQUIRED }}
+          LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET: ${{ (secrets.LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET || secrets.OGL_DEFENSIVE_DIRECTIVE_SECRET) }}
+          WATCHDOG_ENABLED: ${{ vars.WATCHDOG_ENABLED }}
+          WATCHDOG_PROVIDER: ${{ vars.WATCHDOG_PROVIDER }}
+          WATCHDOG_MODEL: ${{ vars.WATCHDOG_MODEL }}
+          WATCHDOG_API_KEY: ${{ secrets.WATCHDOG_API_KEY }}
+          WATCHDOG_SYSTEM_PROMPT: ${{ secrets.WATCHDOG_SYSTEM_PROMPT }}
+          MAX_OUTPUT_TOKENS: ${{ vars.MAX_OUTPUT_TOKENS }}
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_BASE_URL: ${{ vars.OPENAI_BASE_URL || '' }}
+          LLM_PROVIDER: ${{ vars.LLM_PROVIDER || '' }}
+          LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
+          SEARCHER_PROVIDER: ${{ vars.SEARCHER_PROVIDER || '' }}
+          SEARCHER_MODEL: ${{ inputs.searcher_model || vars.SEARCHER_MODEL || '' }}
+          AUDITOR_PROVIDER: ${{ vars.AUDITOR_PROVIDER || '' }}
+          AUDITOR_MODEL: ${{ inputs.auditor_model || vars.AUDITOR_MODEL || '' }}
+          LLM_THINKING_LEVEL: ${{ vars.LLM_THINKING_LEVEL || '' }}
+          SEARCHER_THINKING_LEVEL: ${{ inputs.searcher_thinking || vars.SEARCHER_THINKING_LEVEL || '' }}
+          AUDITOR_THINKING_LEVEL: ${{ inputs.auditor_thinking || vars.AUDITOR_THINKING_LEVEL || '' }}
+          GOOGLE_SEARCH_MODE: ${{ inputs.google_search || vars.GOOGLE_SEARCH_MODE || 'rebuttal' }}
+          INPUT_FORCE: ${{ inputs.force || false }}
+          INPUT_MOCK_AGENTS: ${{ inputs.mock_agents || false }}
+          INPUT_MAX_CANDIDATES: ${{ inputs.max_candidates || vars.MAX_CANDIDATES || '100' }}
+          INPUT_MAX_PITCHES: ${{ inputs.max_pitches || vars.MAX_PITCHES || '20' }}
+          INPUT_MAX_SHORTLIST: ${{ inputs.max_shortlist || vars.MAX_SHORTLIST || '10' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p run_logs stage/triage
+          RUN_TAG="$(date -u +%G-W%V_%Y%m%d)"
+          OUT_DIR="stage/triage/${RUN_TAG}"
+          mkdir -p "${OUT_DIR}"
+          echo "run_tag=${RUN_TAG}" >> "${GITHUB_OUTPUT}"
+
+          # Copy existing state files into stage/triage so run_triage_pipeline can read & update them
+          [ -f repo-data/triage/last_triaged_sha256.txt ] && cp -f repo-data/triage/last_triaged_sha256.txt stage/triage/
+          [ -f repo-data/triage/reviewed_papers.json ] && cp -f repo-data/triage/reviewed_papers.json stage/triage/
+
+          ARGS=(
+            "repo-code/scripts/run_triage_pipeline.py"
+            "--candidates" "repo-data/candidates/latest.jsonl"
+            "--output-dir" "${OUT_DIR}"
+            "--state-file" "stage/triage/last_triaged_sha256.txt"
+            "--reviewed-db" "stage/triage/reviewed_papers.json"
+            "--max-candidates" "${INPUT_MAX_CANDIDATES}"
+            "--max-pitches" "${INPUT_MAX_PITCHES}"
+            "--max-shortlist" "${INPUT_MAX_SHORTLIST}"
+            "--log-file" "run_logs/triage.log"
+            "--log-level" "INFO"
+          )
+
+          if [ "${INPUT_FORCE}" = "true" ]; then
+            ARGS+=("--force")
+          fi
+          if [ "${INPUT_MOCK_AGENTS}" = "true" ]; then
+            ARGS+=("--mock-agents")
+          fi
+
+          python3 "${ARGS[@]}"
+
+          if [ -f "${OUT_DIR}/digest.md" ]; then
+            cp -f "${OUT_DIR}/digest.md" "stage/triage/latest_digest.md"
+            [ -f "${OUT_DIR}/digest.html" ] && cp -f "${OUT_DIR}/digest.html" "stage/triage/latest_digest.html" || true
+            echo "produced=true" >> "${GITHUB_OUTPUT}"
+          else
+            echo "produced=false" >> "${GITHUB_OUTPUT}"
+          fi
+
+      - name: Upload staged triage artifacts & logs (14-day retention)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: triage-run-${{ github.run_number }}
+          path: |
+            run_logs/
+            stage/triage/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish-triage:
+    needs: triage-compute
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      issues: write
+
+    steps:
+      - name: Clone trusted scripts from branch (SHA-1 & SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "${{ github.ref_name }}" \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
+            repo-code
+
+      - name: Checkout isolated data/harvester branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          OBJ_FMT=$(git -C repo-code rev-parse --show-object-format 2>/dev/null || echo "sha1")
+          mkdir -p repo-data
+          cd repo-data
+          git init --object-format="${OBJ_FMT}"
+          git config user.name "LabWeeklyLiteratureDigest-triage[bot]"
+          git config user.email "LabWeeklyLiteratureDigest-triage[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          git fetch --depth=1 origin data/harvester
+          git checkout -B data/harvester origin/data/harvester
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Download staged triage artifacts
+        uses: actions/download-artifact@v7
+        with:
+          name: triage-run-${{ github.run_number }}
+          path: downloaded
+
+      - name: Re-validate triage JSON via L4 & sync into unified registry (0 LLM secrets)
+        env:
+          RUN_TAG: ${{ needs.triage-compute.outputs.run_tag }}
+          PRODUCED: ${{ needs.triage-compute.outputs.produced }}
+          MAX_SHORTLIST: ${{ inputs.max_shortlist || vars.MAX_SHORTLIST || '10' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE_TRIAGE="downloaded/stage/triage"
+          [ -d "downloaded/triage" ] && STAGE_TRIAGE="downloaded/triage"
+          mkdir -p repo-data/triage
+          [ -d "${STAGE_TRIAGE}" ] && cp -rf "${STAGE_TRIAGE}/." repo-data/triage/
+
+          REG_DIR="repo-data/registry"
+          OUT_DIR="repo-data/triage/${RUN_TAG}"
+
+          if [ "${PRODUCED}" = "true" ] && [ -f "${OUT_DIR}/04_verdict.json" ]; then
+            python3 repo-code/scripts/lab_weekly_literature_digest_security_gates.py validate-hop \
+              --stage pitch --file "${OUT_DIR}/01_pitches.json"
+            python3 repo-code/scripts/lab_weekly_literature_digest_security_gates.py validate-hop \
+              --stage verdict --file "${OUT_DIR}/04_verdict.json" \
+              --critique-file "${OUT_DIR}/02_critiques.json" \
+              --max-shortlist "${MAX_SHORTLIST}"
+          fi
+
+          if [ -f "repo-data/triage/reviewed_papers.json" ]; then
+            python3 repo-code/scripts/registry_db.py \
+              --registry-dir "${REG_DIR}" \
+              migrate-reviewed \
+              --reviewed-json repo-data/triage/reviewed_papers.json
+          else
+            python3 repo-code/scripts/registry_db.py --registry-dir "${REG_DIR}" init
+          fi
+
+          if [ "${PRODUCED}" = "true" ] && [ -f "${OUT_DIR}/04_verdict.json" ]; then
+            python3 repo-code/scripts/registry_db.py \
+              --registry-dir "${REG_DIR}" \
+              ingest-triage \
+              --verdict "${OUT_DIR}/04_verdict.json" \
+              --pitches "${OUT_DIR}/01_pitches.json" \
+              --source-type literature
+          fi
+
+      - name: Open GitHub Issue with Triage Digest for human approval
+        id: open_issue
+        if: ${{ (github.event_name != 'workflow_dispatch' || inputs.open_issue == true) && needs.triage-compute.outputs.produced == 'true' }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RUN_TAG: ${{ needs.triage-compute.outputs.run_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          OUT_DIR="repo-data/triage/${RUN_TAG}"
+          gh label create "triage-digest" --repo "${{ github.repository }}" --color "0E8A16" --description "Automated LabWeeklyLiteratureDigest study digest" --force || true
+          gh label create "approved-for-build" --repo "${{ github.repository }}" --color "1D76DB" --description "Human-approved shortlist item for plugin build" --force || true
+          ISSUE_URL=$(gh issue create \
+            --repo "${{ github.repository }}" \
+            --title "[Triage Digest] LabWeeklyLiteratureDigest Wet-Lab Tech Radar (${RUN_TAG})" \
+            --label "triage-digest" \
+            --body-file "${OUT_DIR}/digest.md")
+          ISSUE_NUM="${ISSUE_URL##*/}"
+          echo "Created Triage Digest Issue #${ISSUE_NUM}: ${ISSUE_URL}"
+
+          if [[ "${ISSUE_NUM}" =~ ^[0-9]+$ ]] && [ -f "${OUT_DIR}/04_verdict.json" ]; then
+            python3 - "${OUT_DIR}/04_verdict.json" "${OUT_DIR}/01_pitches.json" "${ISSUE_NUM}" "${ISSUE_URL}" << 'PYEOF'
+          import json, sys
+          from pathlib import Path
+          sys.path.insert(0, "repo-code/scripts")
+          from registry_db import RegistryDB
+
+          verdict_doc = json.loads(Path(sys.argv[1]).read_text("utf-8"))
+          p_raw = json.loads(Path(sys.argv[2]).read_text("utf-8")) if Path(sys.argv[2]).exists() else []
+          pitches = {p.get("pitchId"): p for p in RegistryDB._as_record_list(p_raw, "pitches") if p.get("pitchId")}
+          issue_num = int(sys.argv[3])
+          issue_url = sys.argv[4]
+          db = RegistryDB("repo-data/registry")
+          items = db.load_items()
+          linked = 0
+          for v in RegistryDB._as_record_list(verdict_doc, "verdicts"):
+              pid = v.get("pitchId", "")
+              p = pitches.get(pid, {})
+              iid, _, _ = RegistryDB.resolve_triage_ref(v, p, source_type="literature")
+              if iid in items:
+                  db.transition(
+                      item_id=iid,
+                      to_status=items[iid]["status"],
+                      actor="LabWeeklyLiteratureDigest-triage[bot]",
+                      action="link_digest_issue",
+                      issue_number=issue_num,
+                      ref_url=issue_url,
+                      note=f"Linked to triage digest issue #{issue_num}",
+                      force=True,
+                  )
+                  linked += 1
+          print(f"Linked {linked} item(s) to Issue #{issue_num} in registry.")
+          PYEOF
+          fi
+
+      - name: Push triage archive & registry to data/harvester branch
+        env:
+          RUN_TAG: ${{ needs.triage-compute.outputs.run_tag }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd repo-data
+          git add triage/ registry/
+          if git diff --cached --quiet; then
+            echo "No triage or registry changes to push."
+            exit 0
+          fi
+          git commit -m "chore(triage): publish study digest & sync registry (${RUN_TAG})"
+          git push origin data/harvester
+
+      - name: Email the published LabWeeklyLiteratureDigest digest without a second review
+        if: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EMAIL || vars.OGL_DIGEST_EMAIL) == 'true' && (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) != 'true' && inputs.mock_agents != true && needs.triage-compute.outputs.produced == 'true' && github.ref_name == github.event.repository.default_branch }}
+        env:
+          RUN_TAG: ${{ needs.triage-compute.outputs.run_tag }}
+          EMAIL_TO: ${{ secrets.EMAIL_TO }}
+          EMAIL_FROM: ${{ secrets.EMAIL_FROM }}
+          SMTP_HOST: ${{ vars.SMTP_HOST }}
+          SMTP_PORT: ${{ vars.SMTP_PORT || '587' }}
+          SMTP_USER: ${{ secrets.SMTP_USER }}
+          SMTP_PASS: ${{ secrets.SMTP_PASS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 repo-code/scripts/mail_triage.py --root repo-data --tag "${RUN_TAG}"

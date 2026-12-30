@@ -1,0 +1,261 @@
+# Path: .github/workflows/literature_harvester.yml
+# Purpose: Automated scheduled LabWeeklyLiteratureDigest Harvester + cache maintenance (0 LLM tokens, zero server cost)
+# Security Architecture:
+#   - Workflow-level least-privilege default: `contents: read`.
+#   - Job 1 (`harvest-and-clean`, read-only): fetches external literature APIs and runs static L1 gates without write token.
+#   - Job 2 (`publish-candidates`, scoped `contents: write`): downloads staged candidate files and pushes to `data/harvester`.
+
+name: LabWeeklyLiteratureDigest Harvester
+
+on:
+  schedule:
+    # Runs automatically every Monday at 02:00 UTC (weekly, covering the past 7 days with historical deduplication)
+    - cron: "0 2 * * 1"
+  workflow_dispatch:
+    inputs:
+      apis:
+        description: "Enabled APIs (comma-separated or all)"
+        required: false
+        default: "crossref,europepmc,biorxiv,pubmed,openalex"
+      days:
+        description: "Lookback days (used when start_date is empty)"
+        required: false
+        default: "7"
+      start_date:
+        description: "Optional start date (YYYY-MM-DD)"
+        required: false
+        default: ""
+      end_date:
+        description: "Optional end date (YYYY-MM-DD)"
+        required: false
+        default: ""
+      profile:
+        description: "Optional Profile JSON path (leave blank to auto-load scripts/harvester_config.json)"
+        required: false
+        default: ""
+      output_format:
+        description: "Output formats (jsonl,md,csv or all)"
+        required: false
+        default: "jsonl,md,csv"
+      dry_run:
+        description: "Dry-run mode (do not push to data branch)"
+        type: boolean
+        required: false
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  # Shares write lock with triage, vendor-watch, and issue-responder to queue runs and prevent data/harvester push conflicts
+  group: lab-weekly-literature-digest-data-write
+  cancel-in-progress: false
+
+jobs:
+  harvest-and-clean:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+
+    steps:
+      - name: Clone scripts from branch (read-only, SHA-1 & SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "${{ github.ref_name }}" \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
+            repo-code
+          git -C repo-code remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Checkout or initialize isolated data/harvester branch (read-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          OBJ_FMT=$(git -C repo-code rev-parse --show-object-format 2>/dev/null || echo "sha1")
+          echo "Detected repository object format: ${OBJ_FMT}"
+          mkdir -p repo-data
+          cd repo-data
+          git init --object-format="${OBJ_FMT}"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+
+          if git ls-remote --exit-code --heads origin data/harvester >/dev/null 2>&1; then
+            git fetch --depth=1 origin data/harvester
+            git checkout -B data/harvester origin/data/harvester
+          else
+            git checkout --orphan data/harvester
+            mkdir -p candidates
+            touch candidates/.gitkeep
+          fi
+          git remote set-url origin "https://github.com/${{ github.repository }}.git"
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Run literature harvester (0 LLM Token)
+        env:
+          LAB_WEEKLY_LITERATURE_DIGEST_HARVESTER_MAILTO: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_HARVESTER_MAILTO || vars.OGL_HARVESTER_MAILTO) || 'LabWeeklyLiteratureDigest-harvester@users.noreply.github.com' }}
+          NCBI_API_KEY: ${{ secrets.NCBI_API_KEY }}
+          INPUT_APIS: ${{ inputs.apis || 'crossref,europepmc,biorxiv,pubmed,openalex' }}
+          INPUT_DAYS: ${{ inputs.days || '7' }}
+          INPUT_START_DATE: ${{ inputs.start_date || '' }}
+          INPUT_END_DATE: ${{ inputs.end_date || '' }}
+          WEEKLY_ENABLED: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) == 'true' }}
+          INPUT_PROFILE: ${{ inputs.profile || '' }}
+          INPUT_OUTPUT_FORMAT: ${{ inputs.output_format || 'jsonl,md,csv' }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p run_logs
+
+          ARGS=(
+            "repo-code/scripts/fetch_candidates.py"
+            "--apis" "${INPUT_APIS}"
+            "--days" "${INPUT_DAYS}"
+            "--output-format" "${INPUT_OUTPUT_FORMAT}"
+            "--output-dir" "repo-data/candidates"
+            "--seen-db" "repo-data/candidates/seen_keys.txt"
+            "--log-file" "run_logs/harvester.log"
+            "--log-level" "INFO"
+          )
+
+          if [ -n "${INPUT_START_DATE}" ]; then
+            ARGS+=("--start-date" "${INPUT_START_DATE}")
+          fi
+          if [ -n "${INPUT_END_DATE}" ]; then
+            ARGS+=("--end-date" "${INPUT_END_DATE}")
+          fi
+          if [ -n "${INPUT_PROFILE}" ] && [ -f "repo-code/${INPUT_PROFILE}" ]; then
+            ARGS+=("--config" "repo-code/${INPUT_PROFILE}")
+          fi
+          if [ "${INPUT_DRY_RUN}" = "true" ]; then
+            ARGS+=("--dry-run")
+          fi
+
+          if [ "$WEEKLY_ENABLED" = "true" ]; then
+            ARGS+=("--digest-export" "run_logs/weekly")
+          fi
+          python3 "${ARGS[@]}"
+
+      - name: Update latest.* pointers for downstream Agents
+        if: ${{ inputs.dry_run != true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd repo-data/candidates
+          for ext in jsonl md csv; do
+            newest=$(ls -1t candidates_*."${ext}" 2>/dev/null | head -n 1 || true)
+            if [ -n "${newest}" ]; then
+              cp -f "${newest}" "latest.${ext}"
+            fi
+          done
+          newest_sum=$(ls -1t run_summary_*.json 2>/dev/null | head -n 1 || true)
+          if [ -n "${newest_sum}" ]; then
+            cp -f "${newest_sum}" "latest_summary.json"
+          fi
+
+      - name: Run housekeeper (prune expired files & cap storage)
+        if: ${{ inputs.dry_run != true }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 repo-code/scripts/housekeeper.py \
+            --candidates-dir repo-data/candidates \
+            --logs-dir run_logs \
+            --seen-db repo-data/candidates/seen_keys.txt \
+            --retain-days 60 \
+            --max-total-mb 100 \
+            --max-seen-keys 50000
+
+      - name: Upload staged candidates & logs as artifact (14-day retention)
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: harvester-stage-${{ github.run_number }}
+          path: |
+            repo-data/candidates/
+            run_logs/
+          retention-days: 14
+          if-no-files-found: ignore
+
+  publish-candidates:
+    needs: harvest-and-clean
+    if: ${{ inputs.dry_run != true }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+
+    steps:
+      - name: Clone trusted scripts from branch (SHA-1 & SHA-256 compatible)
+        shell: bash
+        run: |
+          set -euo pipefail
+          git clone --depth=1 --branch "${{ github.ref_name }}" \
+            "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git" \
+            repo-code
+
+      - name: Checkout or initialize isolated data/harvester branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          OBJ_FMT=$(git -C repo-code rev-parse --show-object-format 2>/dev/null || echo "sha1")
+          mkdir -p repo-data
+          cd repo-data
+          git init --object-format="${OBJ_FMT}"
+          git config user.name "LabWeeklyLiteratureDigest-harvester[bot]"
+          git config user.email "LabWeeklyLiteratureDigest-harvester[bot]@users.noreply.github.com"
+          git remote add origin "https://x-access-token:${{ secrets.GITHUB_TOKEN }}@github.com/${{ github.repository }}.git"
+          if git ls-remote --exit-code --heads origin data/harvester >/dev/null 2>&1; then
+            git fetch --depth=1 origin data/harvester
+            git checkout -B data/harvester origin/data/harvester
+          else
+            git checkout --orphan data/harvester
+            mkdir -p candidates
+            touch candidates/.gitkeep
+          fi
+
+      - name: Download staged candidates
+        uses: actions/download-artifact@v7
+        with:
+          name: harvester-stage-${{ github.run_number }}
+          path: stage
+
+      - name: Prepare Python for optional weekly queue
+        if: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) == 'true' }}
+        uses: actions/setup-python@v6
+        with:
+          python-version: "3.11"
+
+      - name: Queue the exact harvested batch for weekly review
+        if: ${{ (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW || vars.OGL_WEEKLY_DIGEST) == 'true' }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 repo-code/weekly_digest/scripts/ingest_lab_weekly_literature_digest.py --root repo-data --batch stage/run_logs/weekly --run-id "${{ github.run_id }}"
+
+      - name: Sync staged candidates & push to isolated data/harvester branch
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -d stage/repo-data/candidates ]; then
+            mkdir -p repo-data/candidates
+            cp -rf stage/repo-data/candidates/. repo-data/candidates/
+          elif [ -d stage/candidates ]; then
+            mkdir -p repo-data/candidates
+            cp -rf stage/candidates/. repo-data/candidates/
+          fi
+          cd repo-data
+          git add candidates/
+          if [ -f digests/ogl_run_id.txt ] && [ "$(cat digests/ogl_run_id.txt)" = "${{ github.run_id }}" ]; then
+            git add digests/
+          fi
+          if git diff --cached --quiet; then
+            echo "No new candidate updates to push."
+            exit 0
+          fi
+          git commit -m "chore(harvester): update literature candidates ($(date -u +%Y-%m-%d))"
+          git push origin data/harvester

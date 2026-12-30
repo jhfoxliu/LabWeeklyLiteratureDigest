@@ -86,11 +86,6 @@ Configure under **Settings -> Secrets and variables -> Actions -> Variables**:
 2. **Actions -> LabWeeklyLiteratureDigest Triage & Digest -> Run workflow**:
    - Supports per-run overrides for `searcher_model`, `auditor_model`, `searcher_thinking`, `auditor_thinking`, `max_shortlist`, `force`, and `dry_run`.
 
-### 4.3 Human Approval Gate
-Review the latest `triage-digest` Issue, including Study Section score deltas (e.g., `3 -> 4 (+1)`) and the 4-dimension rubric:
-- Add the **`approved-for-build`** label to promote a shortlisted method to plugin implementation.
-- If key experimental parameters are missing from the abstract (`Conceded` in Rebuttal), download the full-text PDF and run Deep Audit.
-
 ## 5. Deep Audit Full-Text Review
 
 Name files with either the `pitchId` (e.g., `pitch_04_SMITH.pdf`) or a DOI fragment (e.g., `10.1021_acs.analchem.6c06310.pdf`) to auto-link `01_pitches.json` and `Q1..Q3` critiques; unmatched PDFs are also supported for standalone review.

@@ -172,3 +172,13 @@ python scripts/send_email.py --md digest.md --html digest.html --subject "LabWee
 python -m unittest discover -s tests -v
 python -m unittest discover -s weekly_digest/tests -v
 ```
+
+### AI usage
+
+This project is developed under human supervision. The author uses Gemini-Neon/Helium and GPT6.3-Astra for code development.
+
+### Copyright
+
+Copyright (c) 2026 Jianheng Fox Liu. All rights reserved.
+
+

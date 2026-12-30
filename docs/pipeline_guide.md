@@ -52,7 +52,7 @@ Go to **Settings -> Secrets and variables -> Actions -> Secrets**:
 | `OPENAI_API_KEY` | Either required | API key for OpenAI / OpenRouter / DeepSeek or other OpenAI-compatible endpoints. |
 | `NCBI_API_KEY` | Optional | Increases PubMed rate limits. |
 | `DROPBOX_REFRESH_TOKEN` | Deep Audit | Long-lived Dropbox OAuth2 refresh token (used with `DROPBOX_APP_KEY` and `DROPBOX_APP_SECRET`). |
-| `SEARCHER_SYSTEM_PROMPT` / `AUDITOR_SYSTEM_PROMPT` / `VENDOR_TRIAGE_PROMPTS` / `WATCHDOG_SYSTEM_PROMPT` / `LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN` / `LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET` | Required in live runs | Fail-closed role prompts and security defense secrets (see `INSTALL.md` for full setup). |
+| `SEARCHER_SYSTEM_PROMPT` / `AUDITOR_SYSTEM_PROMPT` / `VENDOR_TRIAGE_PROMPTS` / `WATCHDOG_SYSTEM_PROMPT` / `LAB_WEEKLY_LITERATURE_DIGEST_CANARY_TOKEN` / `LAB_WEEKLY_LITERATURE_DIGEST_DEFENSIVE_DIRECTIVE_SECRET` | Required in live runs | Fail-closed role prompts and security defense secrets (see `README.md` for full setup). |
 
 ### 3.3 Model & Runtime Settings (Repository Variables)
 Configure under **Settings -> Secrets and variables -> Actions -> Variables**:

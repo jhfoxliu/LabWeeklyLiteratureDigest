@@ -6,6 +6,8 @@ Existing installations can keep their previous repository variables and secrets.
 
 Place the project files at the root of your default branch, including `.github/workflows/`. Enable **Actions** and **Issues**. If you are upgrading, keep the existing `data/harvester` branch and any custom configuration.
 
+Under **Settings → Actions → General**, select **Allow all actions and reusable workflows** and keep **Read repository contents and packages permissions** (least-privilege default). Each workflow declares `permissions: contents: read` at the top level and grants `contents: write` / `issues: write` only to its isolated, zero-LLM-secret publish job.
+
 Go to **Settings → Secrets and variables → Actions**. Use **Secrets** for credentials and private prompts. Use **Variables** for model names, feature switches, and ports.
 
 ### Required secrets for live literature reviews
@@ -20,7 +22,7 @@ Go to **Settings → Secrets and variables → Actions**. Use **Secrets** for cr
 
 If you already have these secrets, keep them. If you configure both providers, set `LLM_PROVIDER` to `gemini` or `openai`.
 
-### Model selection
+### Model selection and runtime variables
 
 | Task | Gemini default | OpenAI default |
 | --- | --- | --- |
@@ -28,6 +30,19 @@ If you already have these secrets, keep them. If you configure both providers, s
 | Review and specification writing | `gemini-4-neon` | `gpt-6.2-sol` |
 
 Leave `LLM_MODEL`, `SEARCHER_MODEL`, and `AUDITOR_MODEL` unset to use the defaults. Set `LLM_MODEL` to override both review roles, or use `SEARCHER_MODEL` and `AUDITOR_MODEL` to override them separately. Model names entered during a manual run take precedence.
+
+Optional repository variables under **Settings → Secrets and variables → Actions → Variables**:
+
+| Variable | Recommended value | Description |
+| --- | --- | --- |
+| `WATCHDOG_ENABLED` | `1` | Enable Watchdog content canonicalization middleware |
+| `WATCHDOG_REQUIRED` | `1` | Fail closed if Watchdog is enabled without valid credentials |
+| `WATCHDOG_PROVIDER` | `gemini` | Watchdog API provider (`gemini` or `openai`) |
+| `WATCHDOG_MODEL` | `gemini-helium` / `gpt-6.2-sol` | Provider-specific default |
+| `MAX_OUTPUT_TOKENS` | `4096` | Hard upper bound on per-call LLM output tokens |
+| `SEARCHER_THINKING_LEVEL` | `medium` | Reasoning effort for Searcher (`low` / `medium` / `high`) |
+| `AUDITOR_THINKING_LEVEL` | `medium` | Reasoning effort for Auditor (`low` / `medium` / `high`) |
+| `GOOGLE_SEARCH_MODE` | `proxy` | Rebuttal verification mode (`proxy` for EuropePMC proxy, `rebuttal` for Gemini search, `off` for offline) |
 
 ## Prompt configuration and security
 
@@ -203,9 +218,25 @@ python scripts/send_email.py --md digest.md --html digest.html --subject "LabWee
 ### Run the offline tests
 
 ```shell
+python -m py_compile scripts/*.py tests/*.py
 python -m unittest discover -s tests -v
 python -m unittest discover -s weekly_digest/tests -v
 ```
+
+### First-run smoke tests on GitHub Actions
+
+1. **Zero-cost smoke test**: Run **LabWeeklyLiteratureDigest Vendor Tool Watch** with `dry_run=true`, `mock_vendors=true`, `mock_agents=true`, and `open_issue=false` to verify the Python environment and Actions permissions.
+2. **Live Watchdog & Secrets check**: Run **LabWeeklyLiteratureDigest Vendor Tool Watch** with `dry_run=true`, `mock_vendors=true`, `mock_agents=false`, `open_issue=false`, and `max_pitches=3`.
+3. **Initialize `data/harvester` and test triage**: Run **LabWeeklyLiteratureDigest Harvester** with `dry_run=false` and `days=3`, then run **LabWeeklyLiteratureDigest Triage & Digest** with `dry_run=true`, `force=true`, `mock_agents=false`, `open_issue=false`, `max_candidates=10`, `max_pitches=3`, and `max_shortlist=3`.
+
+### Troubleshooting
+
+| Symptom | Likely cause | Fix |
+| --- | --- | --- |
+| `RuntimeError: WATCHDOG_REQUIRED=1 is set, but ... missing` | `WATCHDOG_PROVIDER` is not `gemini` or `openai`, or the API key is empty | Set `WATCHDOG_PROVIDER` and verify `GEMINI_API_KEY` / `WATCHDOG_API_KEY` |
+| `RuntimeError: Missing required private prompt Secret '...'` | Required prompt secret is not configured | Add the named secret under **Settings → Secrets and variables → Actions → Secrets** |
+| `watchdog_api_error: HTTP 400` | Incompatible model or thinking parameters | Check provider, model ID, and thinking level settings |
+| `403` on pushing `data/harvester` or opening Issues | Workflow token lacks write scope | Check workflow permissions under **Settings → Actions → General** |
 
 ## 7. AI usage
 

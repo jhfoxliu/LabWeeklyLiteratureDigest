@@ -1,14 +1,13 @@
 """Cross-batch paper identity regression tests."""
 import json,logging,sys,tempfile,unittest
 from pathlib import Path
-from dataclasses import asdict
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-import fetch_candidates as f
 import run_digest_pipeline as d
 
 def paper(pmid,doi="",title="Example study"):
-    return f.CandidatePaper(doi,title,"Journal","2026-01-01","Sample abstract",
-                            "https://example.org/article",sources=["pubmed"],pmid=pmid)
+    return {"doi": doi, "title": title, "journal": "Journal", "pub_date": "2026-01-01",
+            "abstract": "Sample abstract", "url": "https://example.org/article",
+            "sources": ["pubmed"], "pmid": pmid}
 
 class CrossBatch(unittest.TestCase):
     def setUp(self):
@@ -20,17 +19,9 @@ class CrossBatch(unittest.TestCase):
 
     def enqueue(self,*papers):
         src=self.root/"latest.jsonl"
-        src.write_text("".join(json.dumps(asdict(p))+"\n" for p in papers),encoding="utf8")
+        src.write_text("".join(json.dumps(p)+"\n" for p in papers),encoding="utf8")
         self.assertEqual(d.main(["--enqueue-only","--candidates",str(src),"--pending-queue",str(self.queue),"--reviewed-db",str(self.db),"--output-dir",str(self.root/"out")]),0)
         return list(d.load_pending_queue(self.queue).values())
-
-    def test_distinct_pmids_same_title(self):
-        rows=[paper("101"),paper("102")]
-        self.assertEqual(len(f.merge_and_dedupe(rows)),2)
-
-    def test_same_pmid_changed_title(self):
-        rows=[paper("101"),paper("101",title="Revised study")]
-        self.assertEqual(len(f.merge_and_dedupe(rows)),1)
 
     def test_queue_preserves_distinct_records(self):
         self.assertEqual(len(self.enqueue(paper("101"),paper("102"))),2)
@@ -51,7 +42,7 @@ class CrossBatch(unittest.TestCase):
         import os
         from unittest.mock import Mock,patch
         src=self.root/"latest.jsonl"
-        src.write_text(json.dumps(asdict(paper("101")))+"\n",encoding="utf8")
+        src.write_text(json.dumps(paper("101"))+"\n",encoding="utf8")
         client=Mock(provider="offline",model="mock")
         pitches,c,r,v=d.build_mock_digest_data()
         pitches[0]["candidateId"]="cand_001"

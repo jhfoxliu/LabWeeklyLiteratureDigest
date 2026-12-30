@@ -95,12 +95,46 @@ The original LabWeeklyLiteratureDigest triage workflow retains its existing publ
 
 ## 2. Run the literature digest
 
-1. Edit `scripts/harvester_config.json` to choose sources, journals, and keywords.
+1. Edit `scripts/harvester_config.json` to choose sources, journals, and keywords (see [Configure upstream harvesting & filtering](#configure-upstream-harvesting--filtering) below).
 2. Open **Actions → LabWeeklyLiteratureDigest Harvester → Run workflow** and select the default branch.
 3. Keep `jsonl` in the output formats. For a live run, leave `dry_run` unchecked and click **Run workflow**.
 4. After a successful harvest, **LabWeeklyLiteratureDigest Triage & Digest** runs automatically. Look for the `triage-digest` label under **Issues**, or open the `data/harvester` branch to browse the reports.
 
 The harvester runs every Monday at 02:00 UTC (10:00 Beijing time). If the candidate list is unchanged, the review may skip report generation.
+
+### Configure upstream harvesting & filtering
+
+Before any LLM prompt or `DIGEST_LAB_FOCUS` runs, `scripts/fetch_candidates.py` applies a zero-token upstream filter defined in `scripts/harvester_config.json`. Prompts only select from papers that pass this layer—if a topic is missing from the API queries or `positive_keywords`, or matches `exclude_keywords`, it will never reach `candidates/latest.jsonl`.
+
+```json
+{
+  "profile_name": "lab-weekly-literature-digest-default",
+  "apis": {
+    "enabled": ["crossref", "europepmc", "biorxiv", "pubmed", "openalex"],
+    "max_per_api": 40,
+    "pubmed_query": "(cloning OR CRISPR OR \"RNA modification\" OR ...)",
+    "europepmc_query": "(cloning OR CRISPR OR \"RNA modification\" OR ...)",
+    "openalex_query": "CRISPR OR nuclease OR \"RNA modification\"",
+    "biorxiv_categories": ["synthetic biology", "molecular biology", "biochemistry"]
+  },
+  "journals": [
+    { "name": "Nature Methods", "issn": "1548-7091", "tier": "core-methods" },
+    { "name": "Nucleic Acids Research", "issn": "0305-1048", "tier": "nucleic-acids" }
+  ],
+  "filtering": {
+    "min_score": 2,
+    "top_k": 100,
+    "abstract_max_chars": 1500,
+    "output_formats": ["jsonl", "md", "csv"],
+    "positive_keywords": ["crispr", "rna modification", "prime editing"],
+    "exclude_keywords": ["systematic review", "clinical trial", "web server"]
+  }
+}
+```
+
+- **`apis`**: Controls which academic APIs are queried and the search queries (`pubmed_query`, `europepmc_query`, `openalex_query`, `biorxiv_categories`).
+- **`journals`**: Target journal list (by ISSN) used for journal-scoped harvesting.
+- **`filtering`**: Local keyword scoring and exclusion rules (`positive_keywords` boost candidates above `min_score`; `exclude_keywords` drop unwanted article types or topics before capping at `top_k`).
 
 | File or directory on `data/harvester` | Contents |
 | --- | --- |

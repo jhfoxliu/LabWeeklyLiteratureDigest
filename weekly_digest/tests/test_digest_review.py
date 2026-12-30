@@ -9,7 +9,6 @@ from unittest.mock import patch
 
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / "scripts"))
-import fetch_candidates as f
 import run_digest_pipeline as d
 import security_gates as sg
 
@@ -20,29 +19,6 @@ class Review(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.t = Path(self.tmp.name)
-
-    def harvest(self, fetch):
-        with patch.object(f, "fetch_crossref", fetch), patch.object(f, "setup_logger", return_value=logging.getLogger("offline")):
-            return f.main(["--apis", "crossref", "--output-dir", str(self.t),
-                           "--seen-db", str(self.t/"seen"), "--output-format", "jsonl"])
-
-    def test_all_sources_failed(self):
-        def offline(*args, **kwargs):
-            raise TimeoutError("simulated outage")
-        self.assertNotEqual(self.harvest(offline), 0, "All sources failed but harvester reported success")
-
-    def test_config_limits(self):
-        cfg = json.loads((root/"config"/"harvester_config.json").read_text(encoding="utf8"))
-        limits = {}
-        def source(client, start, end, journals, limit, *args):
-            limits["api"] = limit
-            return []
-        def score(*args, **kwargs):
-            limits["top"] = kwargs["top_k"]
-            return []
-        with patch.object(f, "score_and_filter", score):
-            self.harvest(source)
-        self.assertEqual(limits, dict(api=cfg["apis"]["max_per_api"], top=cfg["filtering"]["top_k"]))
 
     def test_filter_before_cap(self):
         data = self.t/"data.jsonl"

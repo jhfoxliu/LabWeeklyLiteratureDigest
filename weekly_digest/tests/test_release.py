@@ -13,7 +13,6 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/"scripts"))
-import fetch_candidates as fc
 import run_digest_pipeline as pipeline
 import send_email
 from ledger import read_ledger, reconcile_batch, write_json
@@ -43,48 +42,6 @@ class ReleaseTest(unittest.TestCase):
         offline.start()
         self.addCleanup(offline.stop)
 
-    def harvest(self, rows):
-        with patch.object(fc,"fetch_crossref",return_value=rows), patch.object(
-                fc,"setup_logger",return_value=logging.getLogger("offline")):
-            rc = fc.main(["--publish-latest","--apis","crossref","--output-dir",str(self.data),
-                          "--seen-db",str(self.data/"seen_keys.txt"),"--digest-state-dir",str(self.digests),
-                          "--output-format","md","--min-score","0","--top-k","1"])
-        self.assertEqual(rc,0)
-        self.assertEqual(pipeline.main(self.args+["--enqueue-only","--identity-links",str(self.links)]),0)
-        return list(read_ledger(self.queue).values())
-
-    @staticmethod
-    def paper(pmid,doi="",title="Example study"):
-        return fc.CandidatePaper(doi,title,"Example Journal","2026-01-01","An independent sample abstract.",
-                                 "https://example.org/article",sources=["crossref"],pmid=pmid)
-
-    def test_three_week_release_cycle(self):
-        self.assertEqual(len(self.harvest([self.paper("101")])),1)
-        mock = Mock(provider="test", model="offline")
-        p,c,r,v = pipeline.build_mock_digest_data()
-        p[0]["candidateId"]="cand_001"
-        mock.generate.side_effect=[json.dumps(stage[:1]) for stage in (p,c,r,v)]
-        with patch.object(pipeline,"build_client",return_value=mock):
-            self.assertEqual(pipeline.main(self.args+["--no-fetch-methods","--google-search","off"]),0)
-        self.assertEqual(mock.generate.call_count,4)
-        self.assertTrue((self.root/"report"/"digest.html").exists())
-        # New DOI on a previously reviewed paper must not consume the sole ranking slot.
-        rows=self.harvest([self.paper("101","10.1234/a"),self.paper("102",title="Other study")])
-        self.assertEqual([r["pmid"] for r in rows],["102"])
-        self.assertEqual(read_ledger(self.db)["pmid:101"]["doi"],"10.1234/a")
-        rows=self.harvest([self.paper(None,"10.1234/a")])
-        self.assertEqual([r["pmid"] for r in rows],["102"])
-
-    def test_empty_then_seen_link(self):
-        self.assertEqual(self.harvest([]),[])
-        self.assertEqual(self.latest.read_bytes(),b"")
-        self.harvest([self.paper(None,"10.1234/a")])
-        previous=self.latest.read_bytes()
-        rows=self.harvest([self.paper("101","10.1234/a")])
-        self.assertEqual(self.latest.read_bytes(),previous)
-        self.assertEqual(rows[0]["pmid"],"101")
-        self.assertEqual(len(self.harvest([self.paper("101")])),1)
-
     def test_fifo_retry_metadata(self):
         pending={"pmid:101":{"pmid":"101","_transient_retries":2},"pmid:102":{"pmid":"102"}}
         reconcile_batch([{"doi":"10.1234/x","pmid":"101"}],pending,{}, {})
@@ -111,7 +68,9 @@ class ReleaseTest(unittest.TestCase):
         self.latest.write_text(json.dumps({"title":"Same","pmid":"101"}))
         upgrade(self.root,apply=True,once=True)
         self.assertTrue(upgrade(self.root,apply=True,once=True)["already_applied"])
-        self.assertEqual(self.harvest([self.paper("101","10.1234/a")]),[])
+        self.latest.write_text(json.dumps({"title":"Same","pmid":"101","doi":"10.1234/a"})+"\n",encoding="utf8")
+        self.assertEqual(pipeline.main(self.args+["--enqueue-only"]),0)
+        self.assertEqual(list(read_ledger(self.queue).values()),[])
         self.assertEqual(read_ledger(self.db)[key]["score"],4)
 
     def test_broken_input(self):

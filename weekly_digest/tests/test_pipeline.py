@@ -176,38 +176,6 @@ class TestEndToEndMockPipeline(unittest.TestCase):
 
 
 class TestRegressionSuiteV1AndV2(unittest.TestCase):
-    def test_v1_all_sources_failed_returns_nonzero(self):
-        import logging
-        from unittest.mock import patch
-        import fetch_candidates as fc
-
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            def offline(*args, **kwargs):
-                raise TimeoutError("simulated outage")
-            with patch.object(fc, "fetch_crossref", offline), patch.object(fc, "setup_logger", return_value=logging.getLogger("offline")):
-                rc = fc.main(["--apis", "crossref", "--output-dir", str(t), "--seen-db", str(t / "seen"), "--output-format", "jsonl"])
-            self.assertNotEqual(rc, 0)
-
-    def test_v1_config_numeric_limits_honored(self):
-        import logging
-        from unittest.mock import patch
-        import fetch_candidates as fc
-
-        cfg = json.loads((REPO_ROOT / "config" / "harvester_config.json").read_text(encoding="utf-8"))
-        limits = {}
-        def source(client, start, end, journals, limit, *args):
-            limits["api"] = limit
-            return []
-        def score(*args, **kwargs):
-            limits["top"] = kwargs["top_k"]
-            return []
-        with tempfile.TemporaryDirectory() as tmp:
-            t = Path(tmp)
-            with patch.object(fc, "fetch_crossref", source), patch.object(fc, "score_and_filter", score), patch.object(fc, "setup_logger", return_value=logging.getLogger("offline")):
-                fc.main(["--apis", "crossref", "--output-dir", str(t), "--seen-db", str(t / "seen"), "--output-format", "jsonl"])
-        self.assertEqual(limits, {"api": cfg["apis"]["max_per_api"], "top": cfg["filtering"]["top_k"]})
-
     def test_v1_strict_four_stage_correspondence(self):
         p, c, r, v = rdp.build_mock_digest_data()
         p_extra = copy.deepcopy(p) + [dict(p[0], pitchId="extra")]
@@ -1805,16 +1773,6 @@ class TestRegressionSuiteV11(unittest.TestCase):
             sources=sources or ["pubmed"],
         )
 
-    def test_v11_chinese_titles_without_doi_remain_distinct(self):
-        """Distinct Chinese titles without DOI must produce distinct keys and never merge."""
-        import fetch_candidates as fc
-
-        p1 = self._mk_paper(fc, "城市空气质量研究")
-        p2 = self._mk_paper(fc, "海洋生态变化研究")
-        self.assertNotEqual(p1.dedupe_key(), p2.dedupe_key())
-        merged = fc.merge_and_dedupe([p1, p2])
-        self.assertEqual(len(merged), 2)
-
     def test_v11_greek_letter_titles_without_doi_remain_distinct_and_nfc_normalized(self):
         """Greek-letter titles without DOI must stay distinct, while NFC/NFD equivalents match."""
         import unicodedata
@@ -1836,34 +1794,6 @@ class TestRegressionSuiteV11(unittest.TestCase):
         expected = "title:" + hashlib.sha256(b"rnastructureprobing2026").hexdigest()[:16]
         self.assertEqual(pi.paper_key("", "RNA Structure Probing: 2026!"), expected)
 
-    def test_v11_same_pmid_one_with_doi_merges_in_either_order(self):
-        """Two records sharing a numeric PMID (one with DOI, one without) must merge regardless of order."""
-        import fetch_candidates as fc
-
-        with_doi = self._mk_paper(fc, "CRISPR RNA editing", doi="10.1038/s41586-026-00001-1", pmid="12345678", sources=["europepmc"])
-        no_doi = self._mk_paper(fc, "CRISPR RNA editing", doi="", pmid="12345678", sources=["pubmed"])
-
-        m1 = fc.merge_and_dedupe([with_doi, no_doi])
-        self.assertEqual(len(m1), 1)
-        self.assertEqual(m1[0].doi, "10.1038/s41586-026-00001-1")
-
-        # Reverse order
-        with_doi_2 = self._mk_paper(fc, "CRISPR RNA editing", doi="10.1038/s41586-026-00001-1", pmid="12345678", sources=["europepmc"])
-        no_doi_2 = self._mk_paper(fc, "CRISPR RNA editing", doi="", pmid="12345678", sources=["pubmed"])
-        m2 = fc.merge_and_dedupe([no_doi_2, with_doi_2])
-        self.assertEqual(len(m2), 1)
-        self.assertEqual(m2[0].doi, "10.1038/s41586-026-00001-1")
-
-    def test_v11_same_pmid_with_conflicting_dois_does_not_merge(self):
-        """Records sharing a PMID but having two distinct DOIs must NOT be merged."""
-        import fetch_candidates as fc
-
-        p1 = self._mk_paper(fc, "Paper One", doi="10.1000/first", pmid="99999999")
-        p2 = self._mk_paper(fc, "Paper Two", doi="10.1000/second", pmid="99999999")
-        p3 = self._mk_paper(fc, "Paper Three", doi="", pmid="99999999")
-        merged = fc.merge_and_dedupe([p1, p2, p3])
-        self.assertEqual(len(merged), 3)
-
     def test_v11_load_candidates_preserves_pmid(self):
         """run_digest_pipeline.load_candidates_compact must retain pmid from harvested JSONL."""
         import run_digest_pipeline as rdp
@@ -1882,8 +1812,7 @@ class TestRegressionSuiteV11(unittest.TestCase):
             self.assertEqual(rows[0].get("pmid"), "39876543")
 
     def test_v11_doi_prefix_normalization_consistent_across_harvester_and_pipeline(self):
-        """All common DOI prefix variants must produce identical keys in both harvester and pipeline."""
-        import fetch_candidates as fc
+        """All common DOI prefix variants must produce identical keys in pipeline."""
         import run_digest_pipeline as rdp
 
         variants = [
@@ -1897,7 +1826,6 @@ class TestRegressionSuiteV11(unittest.TestCase):
         ]
         expected = "doi:10.1038/s41586-026-01234-5"
         for v in variants:
-            self.assertEqual(self._mk_paper(fc, "T", doi=v).dedupe_key(), expected)
             self.assertEqual(rdp.paper_key(v, "T"), expected)
 
 

@@ -108,7 +108,7 @@ class MemoryTests(unittest.TestCase):
         verdicts = [dict(pitchId=str(i), finalScore=3) for i in range(2)]
         (report / "01_pitches.json").write_bytes(json_bytes(pitches))
         (report / "04_verdict.json").write_bytes(json_bytes(verdicts))
-        for channel in ("triage", "digest"):
+        for channel in ("digest",):
             self.phase("select", channel)
             file = Path("select.json")
             manifest = json.loads(file.read_bytes())
@@ -196,7 +196,7 @@ class MemoryTests(unittest.TestCase):
         self.assertEqual(json.loads(open_bytes((config / "preferences.json.age").read_bytes(), key)), {"pool_size": 2})
 
     def test_workflow_boundaries(self):
-        for channel in ("triage", "digest"):
+        for channel in ("digest",):
             workflow = (ROOT / f".github/workflows/literature_{channel}.yml").read_text(encoding="utf8")
             signal, rest = workflow.split("  memory-select:\n")
             selector, rest = rest.split(f"  {channel}-compute:\n")

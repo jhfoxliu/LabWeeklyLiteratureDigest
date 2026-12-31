@@ -684,7 +684,7 @@ def check_canary_and_prompt_leak(
 
 class WatchdogClient:
     """
-    L2 Private-Backend Watchdog Firewall (heterogeneous model, 0 tools, thinkingLevel=minimal, maxOutputTokens=256).
+    L2 Private-Backend Watchdog Firewall (heterogeneous model, 0 tools, configurable thinkingLevel, default maxOutputTokens=2048).
     Activated ONLY when WATCHDOG_ENABLED=1 (or explicitly enabled) and an API key is configured.
     Real prompt & canary token should be injected via private Secrets:
       - WATCHDOG_SYSTEM_PROMPT (required when enabled)
@@ -701,7 +701,7 @@ class WatchdogClient:
         api_key: Optional[str] = None,
         base_url: Optional[str] = None,
         canary_token: Optional[str] = None,
-        max_output_tokens: int = 256,
+        max_output_tokens: Optional[int] = None,
         timeout_sec: int = 45,
         logger: Optional[logging.Logger] = None,
     ) -> None:
@@ -722,7 +722,10 @@ class WatchdogClient:
             self.canary_token = github_secrets.canary()
             base_sys = github_secrets.secret("WATCHDOG_SYSTEM_PROMPT")
             self.system_prompt = build_defensive_system_prompt(base_sys, role="watchdog", canary_token=self.canary_token)
-        self.max_output_tokens = min(256, max(64, int(max_output_tokens)))
+        env_max_toks = os.environ.get("WATCHDOG_MAX_OUTPUT_TOKENS", "").strip()
+        raw_max_toks = max_output_tokens if max_output_tokens is not None else (int(env_max_toks) if env_max_toks else 2048)
+        self.max_output_tokens = min(8192, max(256, int(raw_max_toks)))
+        self.thinking_level = os.environ.get("WATCHDOG_THINKING_LEVEL", "").strip().lower() or None
         self.timeout_sec = timeout_sec
         self.logger = logger or logging.getLogger("lab_weekly_literature_digest.watchdog")
 
@@ -747,7 +750,7 @@ class WatchdogClient:
                     {"role": "user", "content": user_prompt},
                 ],
             }
-            if self.model.startswith("gpt-6.2-sol"):
+            if self.model.rsplit("/", 1)[-1].lower().startswith(("gpt-6", "gpt-5", "o1", "o3", "o4")):
                 payload["max_completion_tokens"] = payload.pop("max_tokens")
                 payload.pop("temperature", None)
             req = urllib.request.Request(
@@ -772,7 +775,7 @@ class WatchdogClient:
                 "temperature": 0.0,
                 "maxOutputTokens": self.max_output_tokens,
                 "responseMimeType": "application/json",
-                **({} if self.model.endswith(("gemini-helium", "gemini-4-neon")) else {"thinkingConfig": {"thinkingLevel": "minimal"}}),
+                **({"thinkingConfig": {"thinkingLevel": self.thinking_level}} if self.thinking_level else ({} if self.model.endswith(("gemini-helium", "gemini-4-neon")) else {"thinkingConfig": {"thinkingLevel": "minimal"}})),
             },
         }
         req = urllib.request.Request(
@@ -811,7 +814,14 @@ class WatchdogClient:
 
         try:
             raw_json = re.sub(r"^```(?:json)?\s*|\s*```$", "", raw_out.strip())
-            parsed = json.loads(raw_json)
+            try:
+                parsed = json.loads(raw_json)
+            except json.JSONDecodeError:
+                start, end = raw_json.find("{"), raw_json.rfind("}")
+                if start != -1 and end > start:
+                    parsed = json.loads(raw_json[start : end + 1])
+                else:
+                    raise
         except Exception:
             self.logger.warning("[watchdog] Silent drop: non-JSON Watchdog output.")
             return False, "", "watchdog_non_json"

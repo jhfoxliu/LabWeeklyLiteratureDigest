@@ -105,7 +105,7 @@ jobs:
           INPUT_DAYS: ${{ inputs.days || '7' }}
           INPUT_START_DATE: ${{ inputs.start_date || '' }}
           INPUT_END_DATE: ${{ inputs.end_date || '' }}
-          WEEKLY_ENABLED: ${{ vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' }}
+          WEEKLY_ENABLED: 'true'
           INPUT_PROFILE: ${{ inputs.profile || '' }}
           INPUT_OUTPUT_FORMAT: ${{ inputs.output_format || 'jsonl,md,csv' }}
           INPUT_DRY_RUN: ${{ inputs.dry_run || false }}
@@ -206,7 +206,6 @@ jobs:
           python-version: "3.11"
 
       - name: Queue the exact harvested batch for weekly review
-        if: ${{ vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' }}
         shell: bash
         run: |
           set -euo pipefail

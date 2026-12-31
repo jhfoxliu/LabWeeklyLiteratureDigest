@@ -83,13 +83,13 @@ permissions:
 
 concurrency:
   # Shares write lock with literature_harvester to prevent data/harvester push conflicts
-  group: ${{ (github.event_name == 'workflow_dispatch' || vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true') && 'lab-weekly-literature-digest-data-write' || github.run_id }}
+  group: lab-weekly-literature-digest-data-write
   cancel-in-progress: false
   queue: max
 
 jobs:
   memory-signal:
-    if: ${{ (github.event_name == 'workflow_dispatch' || (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch)) && vars.MEMORY_ADJUSTMENT_ENABLED == 'true' && inputs.mock_agents != true && !inputs.retry_report_id }}
+    if: ${{ (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch)) && vars.MEMORY_ADJUSTMENT_ENABLED == 'true' && inputs.mock_agents != true && !inputs.retry_report_id }}
     environment: feedback-vault
     runs-on: ubuntu-latest
     timeout-minutes: 10
@@ -191,7 +191,7 @@ jobs:
     needs: [memory-signal, memory-select]
     if: >-
       always() && !cancelled() &&
-      (github.event_name == 'workflow_dispatch' || (vars.LAB_WEEKLY_LITERATURE_DIGEST_EXTRA_REVIEW == 'true' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch)) &&
+      (github.event_name == 'workflow_dispatch' || (github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.head_branch == github.event.repository.default_branch)) &&
       (needs.memory-select.result == 'success' ||
        (needs.memory-signal.result == 'skipped' && needs.memory-select.result == 'skipped'))
     runs-on: ubuntu-latest
@@ -246,8 +246,12 @@ jobs:
           LLM_MODEL: ${{ vars.LLM_MODEL || '' }}
           SEARCHER_PROVIDER: ${{ vars.SEARCHER_PROVIDER || '' }}
           SEARCHER_MODEL: ${{ inputs.searcher_model || vars.SEARCHER_MODEL || '' }}
+          SEARCHER_API_KEY: ${{ secrets.SEARCHER_API_KEY }}
+          SEARCHER_BASE_URL: ${{ vars.SEARCHER_BASE_URL || '' }}
           AUDITOR_PROVIDER: ${{ vars.AUDITOR_PROVIDER || '' }}
           AUDITOR_MODEL: ${{ inputs.auditor_model || vars.AUDITOR_MODEL || '' }}
+          AUDITOR_API_KEY: ${{ secrets.AUDITOR_API_KEY }}
+          AUDITOR_BASE_URL: ${{ vars.AUDITOR_BASE_URL || '' }}
           LLM_THINKING_LEVEL: ${{ vars.LLM_THINKING_LEVEL || '' }}
           SEARCHER_THINKING_LEVEL: ${{ inputs.searcher_thinking || vars.SEARCHER_THINKING_LEVEL || '' }}
           AUDITOR_THINKING_LEVEL: ${{ inputs.auditor_thinking || vars.AUDITOR_THINKING_LEVEL || '' }}
@@ -263,6 +267,9 @@ jobs:
           WATCHDOG_REQUIRED: ${{ vars.WATCHDOG_REQUIRED || '0' }}
           WATCHDOG_PROVIDER: ${{ vars.WATCHDOG_PROVIDER || '' }}
           WATCHDOG_MODEL: ${{ vars.WATCHDOG_MODEL || '' }}
+          WATCHDOG_BASE_URL: ${{ vars.WATCHDOG_BASE_URL || '' }}
+          WATCHDOG_MAX_OUTPUT_TOKENS: ${{ vars.WATCHDOG_MAX_OUTPUT_TOKENS || '' }}
+          WATCHDOG_THINKING_LEVEL: ${{ vars.WATCHDOG_THINKING_LEVEL || '' }}
           WATCHDOG_API_KEY: ${{ secrets.WATCHDOG_API_KEY }}
           WATCHDOG_SYSTEM_PROMPT: ${{ secrets.WATCHDOG_SYSTEM_PROMPT }}
           USE_SELECTION: ${{ needs.memory-select.result == 'success' }}

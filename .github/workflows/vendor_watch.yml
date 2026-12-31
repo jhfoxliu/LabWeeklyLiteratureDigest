@@ -44,7 +44,7 @@ permissions:
   contents: read
 
 concurrency:
-  # Shared write lock across literature_harvester, literature_triage, and vendor_watch
+  # Shared write lock across literature_harvester, literature_digest, and vendor_watch
   group: lab-weekly-literature-digest-data-write
   cancel-in-progress: false
   queue: max

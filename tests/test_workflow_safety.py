@@ -229,7 +229,7 @@ class Safety(unittest.TestCase):
 
     def test_publish_conditions(self):
         workflows = ROOT / ".github" / "workflows"
-        for name in ("literature_triage", "literature_digest", "vendor_watch"):
+        for name in ("literature_digest", "vendor_watch"):
             text = (workflows / (name + ".yml")).read_text(encoding="utf8")
             self.assertIn("inputs.dry_run != true && inputs.mock_agents != true", text)
             self.assertIn("queue: max", text)
